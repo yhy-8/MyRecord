@@ -25,14 +25,7 @@ from server.ai.settings import ModelConfig
 
 
 def _live_model():
-    """优先取 deepseek-v4-flash；若未配置则回退到当前活动模型。"""
-    for name in ("deepseek-v4-flash", None):
-        try:
-            model = ModelConfig.get_model(name)
-        except Exception:
-            continue
-        if str(model.get("api_key") or "").strip():
-            return model
+    """读取服务端单一模型配置。"""
     return ModelConfig.get_model()
 
 

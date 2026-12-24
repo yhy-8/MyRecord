@@ -22,45 +22,48 @@ class ModelSettingsTests(unittest.TestCase):
             ), self.assertRaisesRegex(RuntimeError, "顶层必须是对象"):
                 settings._load_config()
 
-    def test_selected_model_is_persisted_without_rewriting_config(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config_path = Path(directory) / "config.yaml"
-            config_path.write_text(
-                "# 保留这条注释\n"
-                "current_model: first\n"
-                "models:\n"
-                "  - name: first\n"
-                "  - name: second\n",
-                encoding="utf-8",
-            )
-            original_config = settings.CONFIG
-            settings.CONFIG = {
-                "current_model": "first",
-                "models": [{"name": "first"}, {"name": "second"}],
-            }
-            try:
-                with patch.object(
-                    settings, "_get_config_path", return_value=config_path
-                ):
-                    selected = settings.ModelConfig.select("second")
-            finally:
-                settings.CONFIG = original_config
+    def test_single_model_defaults_name_from_model_id(self):
+        with patch.object(
+            settings,
+            "CONFIG",
+            {
+                "model": {
+                    "model_id": "deepseek-chat",
+                    "api_url": "https://api.deepseek.com/chat/completions",
+                    "api_key": "sk-test",
+                }
+            },
+        ):
+            model = settings.ModelConfig.get_model()
 
-            self.assertEqual("second", selected["name"])
-            content = config_path.read_text(encoding="utf-8")
-            self.assertIn("# 保留这条注释", content)
-            self.assertIn('current_model: "second"', content)
+        self.assertEqual("deepseek-chat", model["name"])
+        self.assertEqual("deepseek-chat", model["model_id"])
+
+    def test_legacy_models_list_is_rejected_clearly(self):
+        with patch.object(
+            settings,
+            "CONFIG",
+            {"models": [{"name": "m1"}]},
+        ), self.assertRaisesRegex(RuntimeError, "单一 model 对象"):
+            settings.ModelConfig.get_model()
+
+    def test_missing_or_malformed_model_is_rejected(self):
+        with patch.object(settings, "CONFIG", {}), self.assertRaisesRegex(
+            RuntimeError, "未配置 model"
+        ):
+            settings.ModelConfig.get_model()
+
+        with patch.object(
+            settings, "CONFIG", {"model": "bad"}
+        ), self.assertRaisesRegex(RuntimeError, "model 必须是对象"):
+            settings.ModelConfig.get_model()
 
     def test_deepseek_json_mode_must_be_explicit(self):
         raw_model = {
             "name": "deepseek",
             "api_url": "https://api.deepseek.com/chat/completions",
         }
-        with patch.object(
-            settings,
-            "CONFIG",
-            {"current_model": "deepseek", "models": [raw_model]},
-        ):
+        with patch.object(settings, "CONFIG", {"model": raw_model}):
             effective = settings.ModelConfig.get_model()
 
         self.assertNotIn("json_mode", effective)
@@ -72,112 +75,75 @@ class ModelSettingsTests(unittest.TestCase):
             settings,
             "CONFIG",
             {
-                "models": [
-                    {
-                        "name": "deepseek",
-                        "api_url": "https://api.deepseek.com/chat/completions",
-                    }
-                ],
+                "model": {
+                    "name": "deepseek",
+                    "api_url": "https://api.deepseek.com/chat/completions",
+                }
             },
         ):
             warnings = settings.configuration_warnings()
 
         message = " ".join(warnings)
-        self.assertNotIn("版本", message)
         self.assertIn("json_mode", message)
 
-    def test_config_warnings_cover_active_key_and_search_removed(self):
+    def test_config_warnings_cover_missing_api_key(self):
         with patch.object(
             settings,
             "CONFIG",
             {
-                "current_model": "deepseek",
-                "models": [
-                    {
-                        "name": "deepseek",
-                        "api_url": "https://api.deepseek.com/chat/completions",
-                        "api_key": None,
-                    }
-                ],
+                "model": {
+                    "name": "deepseek",
+                    "api_url": "https://api.deepseek.com/chat/completions",
+                    "api_key": None,
+                },
                 "automation": {"enabled": True, "weekly_report": True},
             },
         ):
             message = " ".join(settings.configuration_warnings())
 
         self.assertIn("api_key 为空", message)
-        self.assertNotIn("搜索", message)
 
-    def test_retry_policy_uses_configured_values_and_defaults(self):
-        with patch.object(
-            settings,
-            "CONFIG",
-            {"retry": {"weekly_report_retry_limit": 5}},
-        ):
-            policy = settings.retry_policy()
-
-        self.assertEqual(5, policy["weekly_report_retry_limit"])
-        self.assertEqual(2, policy["daily_summary_retry_limit"])
-        self.assertEqual(2, policy["monthly_report_retry_limit"])
-        # 没有请求层重试参数
-        self.assertNotIn("empty_response_retry_limit", policy)
-        self.assertNotIn("transient_http_retry_limit", policy)
-        self.assertNotIn("transient_http_backoff_seconds", policy)
-
-    def test_retry_policy_rejects_invalid_numeric_controls(self):
-        # 任务重试次数可为 0（不重试）；负值非法
-        with patch.object(
-            settings,
-            "CONFIG",
-            {"retry": {"daily_summary_retry_limit": -1}},
-        ):
-            with self.assertRaisesRegex(RuntimeError, "非负整数"):
-                settings.retry_policy()
-
-        # 布尔值非法
-        with patch.object(
-            settings,
-            "CONFIG",
-            {"retry": {"weekly_report_retry_limit": True}},
-        ):
-            with self.assertRaisesRegex(RuntimeError, "非负整数"):
-                settings.retry_policy()
-
-        with patch.object(
-            settings,
-            "CONFIG",
-            {"retry": {"unknown_retry": 1}},
-        ):
-            with self.assertRaisesRegex(RuntimeError, "不支持的配置项"):
-                settings.retry_policy()
-
-    def test_configuration_warnings_handle_malformed_sections(self):
-        with patch.object(
-            settings,
-            "CONFIG",
-            {"models": "bad"},
-        ):
+    def test_configuration_warnings_handle_malformed_model(self):
+        with patch.object(settings, "CONFIG", {"model": "bad"}):
             message = " ".join(settings.configuration_warnings())
 
-        self.assertIn("models 必须是数组", message)
+        self.assertIn("model 必须是对象", message)
 
     def test_configuration_warnings_reject_invalid_urls(self):
         with patch.object(
             settings,
             "CONFIG",
             {
-                "current_model": "bad-url",
-                "models": [
-                    {
-                        "name": "bad-url",
-                        "api_url": "http://[",
-                        "api_key": "configured",
-                    }
-                ],
+                "model": {
+                    "name": "bad-url",
+                    "api_url": "http://[",
+                    "api_key": "configured",
+                }
             },
         ):
             message = " ".join(settings.configuration_warnings())
 
         self.assertIn("api_url 无效", message)
+
+    def test_no_retry_policy_or_multi_model_select(self):
+        self.assertFalse(hasattr(settings, "retry_policy"))
+        self.assertFalse(hasattr(settings.ModelConfig, "select"))
+        self.assertFalse(hasattr(settings.ModelConfig, "models"))
+
+    def test_reasoning_effort_must_be_string(self):
+        with patch.object(
+            settings,
+            "CONFIG",
+            {"model": {"model_id": "m", "reasoning_effort": "high"}},
+        ):
+            self.assertEqual("high", settings.ModelConfig.get_model()["reasoning_effort"])
+
+        with patch.object(
+            settings,
+            "CONFIG",
+            {"model": {"model_id": "m", "reasoning_effort": 123}},
+        ), self.assertRaisesRegex(RuntimeError, "reasoning_effort 必须是字符串"):
+            settings.ModelConfig.get_model()
 
 
 if __name__ == "__main__":

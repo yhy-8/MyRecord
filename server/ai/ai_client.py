@@ -150,8 +150,10 @@ def call_ai(
         payload["max_tokens"] = effective_max_tokens
     if is_deepseek and thinking is not None:
         payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-        if thinking:
-            payload["reasoning_effort"] = "high"
+    if thinking is True:
+        reasoning_effort = str(model_config.get("reasoning_effort") or "").strip()
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
     if structured_output and model_config.get("json_mode", False):
         payload["response_format"] = {"type": "json_object"}
 

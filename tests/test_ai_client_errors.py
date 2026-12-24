@@ -186,6 +186,20 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         self.assertFalse(response.success)
         self.assertIn(OUTPUT_TRUNCATED_MARKER, response.text)
 
+    @patch("server.ai.ai_client.requests.post")
+    def test_reasoning_effort_passed_only_when_thinking_enabled_and_configured(self, post):
+        post.return_value = _Resp(self.ok_choices)
+        model = {**self.model, "reasoning_effort": "high"}
+
+        call_ai("问题", model, thinking=True)
+        self.assertEqual("high", post.call_args.kwargs["json"]["reasoning_effort"])
+
+        call_ai("问题", model, thinking=False)
+        self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
+
+        call_ai("问题", {**self.model, "reasoning_effort": ""}, thinking=True)
+        self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
+
 
 class _Resp:
     def __init__(self, data):

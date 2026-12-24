@@ -1,18 +1,17 @@
-# MyRecord 服务端中枢 systemd 单元（裸机 root 运行，明文存储）。
+# MyRecord 服务端后台调度 systemd 单元（仅 AI 自动任务 + 每周自动备份，无端口监听）。
 #
-# 推荐一键部署（在独立 server 工程内）：
+# 推荐一键部署（在服务所在文件夹的上一级执行）：
 #   sudo python -m server.main deploy
-# 该命令会自动带出当前解释器与工程根、按需生成自签证书，写入本单元并执行
+# 该命令会自动创建 <服务文件夹>/.venv 并装依赖，写入本单元并执行
 # systemctl daemon-reload && systemctl start myrecord-server（只部署并启动，
 # 不启用开机自启动）。
 # 若同名服务已部署，deploy 会先 systemctl stop 关停旧服务，覆盖本单元后
 # 再 daemon-reload && start，仍不 enable 开机自启。
 #
-# 以下是 deploy 自动生成的等价内容（供手动/审阅参照）。实际部署以 deploy 渲染的单元为准：
-# 其 ExecStart 解释器为 server/.venv/bin/python（依赖装进该 venv，不写死 /usr/bin/python3）。
-# 下方 ExecStart 的“<...>”为**占位符**，勿直接照抄；请以 `python -m server.main deploy` 生成结果为准。
+# 数据同步不走网络监听端口：客户端通过 SSH 直接拉起服务端 `stdio` 子命令。
+# 以下是 deploy 自动生成的等价内容（供手动/审阅参照）。
 [Unit]
-Description=MyRecord server hub (sync + AI reports + fanout)
+Description=MyRecord server scheduler (AI reports + weekly backup)
 After=network-online.target
 Wants=network-online.target
 

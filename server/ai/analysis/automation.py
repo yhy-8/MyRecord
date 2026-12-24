@@ -1,16 +1,16 @@
-"""自动任务调度（简单调度器，无失败类型区分）。
+"""自动任务调度（固定阶梯退避重试，无手动重试接口）。
 
 三种任务（日总结 / 周报 / 月报）互不依赖、独立调度：
 
 - **检测**：每 15 分钟扫描一次。通过「产物文件是否存在 + 当前时间确定目标周期」判断
   任务是否缺失（昨天总结未写、上一完整自然周/月报未生成）。新发现缺失 → 立即到期执行。
 - **生成**：产物缺失且到期时生成一次（报告只读本周期原始记录流，互不依赖，顺序无关）。
-- **失败重试**：不区分任何失败类型。失败后**立刻开始计时**，30 分钟后自动重试；每尝试一次
-  累加 `attempts`，达到该任务的重试上限（默认 2，即最多执行 3 次）后停止自动重试。
-- **手动 /retry**：直接重试**全部**失败任务（重置计数立即再试一轮），不做顺序约束。
+- **失败重试（固定内置，非配置项，60 秒调度粒度）**：不区分瞬时失败类型，失败后不立刻重试，
+  而是按递增阶梯退避：**1 分钟 → 5 分钟 → 15 分钟 → 30 分钟 → 之后每 1 小时**，共 **24 次重试**
+  （最高间隔封顶 1 小时，总重试时间跨度 **20 小时 51 分钟**，保守覆盖 20 小时以上，足以熬过
+  模型服务商半天级故障）；达上限后停止自动重试。
 
-每个任务的状态（完成 / 失败+原因 / 下次重试时间 / 已达上限）持久化在
-`AnalysisReports/.automation-state.json`。
+每个任务的状态持久化在 `AnalysisReports/.automation-state.json`。
 """
 
 import datetime
@@ -20,7 +20,6 @@ import re
 from pathlib import Path
 
 from ...hub.atomic_write import atomic_write
-
 from .. import journal, settings
 from ..file_lock import FileLock
 from .context import (
@@ -37,7 +36,11 @@ from .orchestrator import (
 logger = logging.getLogger(__name__)
 
 _DETECTION_INTERVAL_MINUTES = 15
-_RETRY_INTERVAL_MINUTES = 30
+# 固定阶梯退避（分钟）：1分 → 5分 → 15分 → 30分 → 之后每 1 小时（共 20 次 1 小时）。
+# 共 24 次重试，总跨度 = 1 + 5 + 15 + 30 + 20 * 60 = 1251 分钟 = 20 小时 51 分钟（> 20 小时）。
+RETRY_BACKOFF_MINUTES: tuple[int, ...] = (1, 5, 15, 30) + (60,) * 20
+MAX_RETRIES: int = len(RETRY_BACKOFF_MINUTES)
+
 # 「正在生成」状态超过该秒数仍未收尾 → 视为上次运行中断（崩溃/重启），允许重新调度。
 _RUNNING_STALE_SECONDS = 600
 
@@ -57,25 +60,19 @@ def _now() -> datetime.datetime:
 
 
 _AUTOMATION_TASKS = ("daily_summary", "weekly_report", "monthly_report")
-_RETRY_LIMIT_KEYS = {
-    "daily_summary": "daily_summary_retry_limit",
-    "weekly_report": "weekly_report_retry_limit",
-    "monthly_report": "monthly_report_retry_limit",
-}
 AUTOMATION_TASK_LABELS = {
     "daily_summary": "日总结",
     "weekly_report": "自动周报",
     "monthly_report": "自动月报",
 }
-# status: "ok"（完成）| "pending"（到期待生成）| "failed"（失败，等待重试）| "blocked"（已达上限）
-_FAILED_STATUSES = {"failed", "blocked"}
 
 
 # ---------- 状态文件 ----------
 
 
-def _load_automation_state() -> dict:
-    path = settings.ANALYSIS_DIR / ".automation-state.json"
+def _load_automation_state(analysis_dir: Path | None = None) -> dict:
+    base = Path(analysis_dir) if analysis_dir is not None else settings.ANALYSIS_DIR
+    path = base / ".automation-state.json"
     if not path.exists():
         return {}
     try:
@@ -185,12 +182,6 @@ def _task_state(task: str, now: datetime.datetime, *, target=None) -> str:
     - ``empty``：该周期**没有任何日记内容**（昨日无日记文件 / 周月周期内无日志），无事可做。
     - ``done``：**产物已存在**（昨日总结已写非占位正文 / 周月报告文件已生成）。
     - ``missing``：**有内容但无产物**，需要（重新）生成。
-
-    判定规则（与设计基线 §9.1 / §9.2 一致）：
-    - 每日总结：昨日日记文件不存在（无记录日不生成文件，见 §3.2）→ ``empty``；
-      文件存在则看 ``<summary>`` 是否为默认占位（``missing``）或已有正文（``done``）。
-    - 周/月报：该周期内无任何日记文件（无实质记录）→ ``empty``；有日志但报告文件
-      不存在 → ``missing``；报告文件已生成 → ``done``。
     """
     target = target or _default_task_target(task, now)
     if task == "daily_summary":
@@ -216,14 +207,10 @@ def _task_missing(task: str, now: datetime.datetime, *, target=None) -> bool:
 # ---------- 生成与重试 ----------
 
 
-def _retry_limit(task: str) -> int:
-    return settings.retry_policy()[_RETRY_LIMIT_KEYS[task]]
-
-
 def _model_ready() -> tuple[bool, str]:
     """返回 (是否能生成, 不可用原因)。
 
-    配置错误 / 活动模型缺 api_key 时不可生成。这类问题靠重试无法自愈（改配置需重启），
+    配置错误 / 模型缺 api_key 时不可生成。这类问题靠重试无法自愈（改配置需重启），
     故不计入「失败（待重试）」，而记作独立的「未配置（无AI）」状态。
     """
     try:
@@ -233,9 +220,9 @@ def _model_ready() -> tuple[bool, str]:
     api_url = str(model.get("api_url") or "").strip()
     api_key = str(model.get("api_key") or "").strip()
     if not api_url:
-        return False, "活动模型 api_url 为空"
+        return False, "模型 api_url 为空"
     if not api_key:
-        return False, "活动模型 api_key 为空"
+        return False, "模型 api_key 为空"
     return True, ""
 
 
@@ -281,7 +268,13 @@ def _retry_due(record: dict, now: datetime.datetime) -> bool:
 
 def _mark_ok(record: dict, tkey: str | None = None) -> None:
     record.update(
-        status="ok", error="", attempts=0, started_at="", next_retry_at=""
+        status="ok",
+        error="",
+        attempts=0,
+        retries=0,
+        max_retries=MAX_RETRIES,
+        started_at="",
+        next_retry_at="",
     )
     if tkey is not None:
         record["target_key"] = tkey
@@ -290,7 +283,13 @@ def _mark_ok(record: dict, tkey: str | None = None) -> None:
 def _mark_empty(record: dict, tkey: str | None = None) -> None:
     """该周期无任何记录：无事可做，记为「无内容」，区别于「已生成」。"""
     record.update(
-        status="empty", error="", attempts=0, started_at="", next_retry_at=""
+        status="empty",
+        error="",
+        attempts=0,
+        retries=0,
+        max_retries=MAX_RETRIES,
+        started_at="",
+        next_retry_at="",
     )
     if tkey is not None:
         record["target_key"] = tkey
@@ -302,6 +301,8 @@ def _mark_unconfigured(record: dict, message: str, tkey: str | None = None) -> N
         status="unconfigured",
         error=message,
         attempts=0,
+        retries=0,
+        max_retries=MAX_RETRIES,
         started_at="",
         next_retry_at="",
     )
@@ -316,34 +317,45 @@ def _mark_failure(
     now: datetime.datetime,
     tkey: str | None = None,
 ) -> None:
+    """记录一次失败并按固定阶梯退避安排下次重试。
+
+    - 首次失败：``attempts=1``, ``retries=0`` → 等待 ``RETRY_BACKOFF_MINUTES[0]``（1 分钟）。
+    - 第 k 次重试失败（1 ≤ k < MAX_RETRIES）：``attempts=k+1``, ``retries=k`` → 等待
+      ``RETRY_BACKOFF_MINUTES[k]``。
+    - 第 ``MAX_RETRIES`` 次重试仍失败：``retries=MAX_RETRIES`` → 进入 ``blocked`` 停止自动重试。
+    """
     attempts = int(record.get("attempts", 0) or 0) + 1
-    limit = _retry_limit(task)
-    # limit 是「首次之后再重试的次数」，共执行 limit+1 次；超过上限即停止
-    if attempts > limit:
+    retries_done = attempts - 1
+    if retries_done >= MAX_RETRIES:
         record.update(
             status="blocked",
             error=message,
             attempts=attempts,
+            retries=MAX_RETRIES,
+            max_retries=MAX_RETRIES,
             started_at="",
             next_retry_at="",
         )
     else:
+        delay_minutes = RETRY_BACKOFF_MINUTES[retries_done]
         record.update(
             status="failed",
             error=message,
             attempts=attempts,
+            retries=retries_done,
+            max_retries=MAX_RETRIES,
             started_at="",
             next_retry_at=_now_text(
-                now + datetime.timedelta(minutes=_RETRY_INTERVAL_MINUTES)
+                now + datetime.timedelta(minutes=delay_minutes)
             ),
         )
     if tkey is not None:
         record["target_key"] = tkey
     logger.warning(
-        "automation_task_failed task=%s attempts=%s limit=%s",
+        "automation_task_failed task=%s retries=%s max_retries=%s",
         task,
-        attempts,
-        limit,
+        min(retries_done, MAX_RETRIES),
+        MAX_RETRIES,
     )
 
 
@@ -367,12 +379,7 @@ def _scan_missing(
     now: datetime.datetime,
     automation: dict,
 ) -> None:
-    """每 15 分钟：严格按文件判定任务状态（empty/done/missing），刷新对应状态。
-
-    以文件为准：产物文件已生成 → 已生成（ok）；周期无记录 → 无内容（empty）；
-    有内容但无产物 → 新缺失则置为「待生成（到期）」。已进入失败/重试安排的（failed/blocked）
-    保留其重试计划，交由 _process_due 按 next_retry_at 处理。
-    """
+    """每 15 分钟：严格按文件判定任务状态（empty/done/missing），刷新对应状态。"""
     for task in _AUTOMATION_TASKS:
         if automation.get(task, True) is not True:
             state.get("tasks", {}).pop(task, None)
@@ -390,13 +397,13 @@ def _scan_missing(
         if st == "empty":
             _mark_empty(record, tkey)
             continue
-        # missing：有内容但无产物。仅当尚未进入失败/重试安排时置为立即到期；
-        # 同周期已失败的保留其重试安排（_process_due 会按 next_retry_at 处理）。
         if not record or record.get("status") in {"ok", "empty"}:
             record.update(
                 status="pending",
                 error="",
                 attempts=0,
+                retries=0,
+                max_retries=MAX_RETRIES,
                 started_at="",
                 next_retry_at=_now_text(now),
                 target_key=tkey,
@@ -422,6 +429,8 @@ def _process_due(
                 status="pending",
                 error="",
                 attempts=0,
+                retries=0,
+                max_retries=MAX_RETRIES,
                 started_at="",
                 next_retry_at=_now_text(now),
                 target_key=tkey,
@@ -432,6 +441,8 @@ def _process_due(
                 status="pending",
                 error="",
                 attempts=0,
+                retries=0,
+                max_retries=MAX_RETRIES,
                 started_at="",
                 next_retry_at=_now_text(now),
                 target_key=tkey,
@@ -444,21 +455,16 @@ def _process_due(
         if st == "empty":
             _mark_empty(record, tkey)
             continue
-        # 到这里：有内容待生成。
-        # 已完成（ok）/已达上限（blocked）无需再生成；正在生成且未超时则等待。
         if record.get("status") in {"ok", "blocked"}:
             continue
         if record.get("status") == "running" and not _is_stale_running(record, now):
             continue
-        # 未配置（无AI）：记录原因；配置修好后（_model_ready 通过）自然进入生成。
         ready, reason = _model_ready()
         if not ready:
             _mark_unconfigured(record, reason, tkey)
             continue
-        # 配置就绪：unconfigured 立即到期；pending 立即到期；失败按 next_retry_at。
         if record.get("status") != "unconfigured" and not _retry_due(record, now):
             continue
-        # 标记「正在生成」并持久化，使 /status 在生成期间可见（生成可能耗时较长）。
         record.update(
             status="running",
             error="",
@@ -472,12 +478,12 @@ def _process_due(
             _mark_ok(record, tkey)
             logger.info("automation_task_completed task=%s", task)
         elif message == REPORT_BUSY_MESSAGE:
-            # 报告锁被占用（如用户正手动生成）：非真实失败，保留待生成（pending），
-            # 不累计 attempts，稍后由 _scan_missing / _process_due 再次尝试。
             record.update(
                 status="pending",
                 error=message,
                 attempts=0,
+                retries=0,
+                max_retries=MAX_RETRIES,
                 started_at="",
                 next_retry_at=_now_text(now),
             )
@@ -530,97 +536,46 @@ def run_due_automatic_tasks() -> None:
             lock.release()
 
 
-def retry_failed_automatic_tasks() -> tuple[bool, str]:
-    """手动 /retry：直接重试全部失败任务（重置计数立即再试一轮，顺序无关）。
-
-    返回 ``(ok, message)``，与 HTTP 层 (server/hub/server.py) 的解包顺序一致。
-    """
-    automation = settings.CONFIG.get("automation", {})
-    if not isinstance(automation, dict) or automation.get("enabled", True) is not True:
-        return False, "自动任务已停用。"
-    lock = _automation_lock()
-    if lock is None:
-        return False, "另一个自动任务正在运行，请稍后重试。"
-    try:
-        state = _load_automation_state()
-        now = _now()
-        failed = [
-            task
-            for task in _AUTOMATION_TASKS
-            if automation.get(task, True) is True
-            and _task_record(state, task).get("status") in _FAILED_STATUSES
-            and _same_period(_task_record(state, task), _default_task_target(task, now))
-        ]
-        if not failed:
-            return True, "当前没有失败的自动任务可重试。"
-        for task in failed:
-            _task_record(state, task).update(
-                status="pending",
-                error="",
-                attempts=0,
-                next_retry_at=_now_text(now),
-                target_key=_target_key(_default_task_target(task, now)),
-            )
-        _process_due(state, now, automation)
-        _save_automation_state(state)
-        remaining = [
-            task
-            for task in failed
-            if _task_record(state, task).get("status") not in {"ok", "empty"}
-        ]
-        if not remaining:
-            return True, "全部失败自动任务重试成功。"
-        labels = "、".join(AUTOMATION_TASK_LABELS[task] for task in remaining)
-        # 只看本次重试的目标任务（failed）：它们可能仍失败/未配置，或因报告锁忙被推迟为
-        # pending；用「仍未能完成」而非「仍失败」，避免把锁忙推迟错误标为失败。
-        # 未被本次重试的 pending/running 任务不计入，避免误报。
-        return False, f"以下自动任务仍未能完成：{labels}"
-    except Exception as error:
-        logger.error(
-            "automation_retry_failed error_type=%s", error.__class__.__name__
-        )
-        return False, f"重试失败: {error}"
-    finally:
-        state = _load_automation_state()
-        state["last_retry_completed_at"] = _now_text(_now())
-        try:
-            _save_automation_state(state)
-        finally:
-            lock.release()
-
-
 # ---------- 状态查询 ----------
 
 
-def failed_automatic_tasks() -> list[tuple[str, str, str]]:
-    """返回当前周期尚未完成的失败任务 ``(task, label, error)`` 列表。
+def automation_status_snapshot(analysis_dir: Path | None = None) -> dict:
+    """汇总任务状态与调度时间（供 /status 查看）。
 
-    跨周期后旧周期失败任务将被丢弃（见 _same_period），因此这里只列当前周期的失败。
+    为失败任务补充已重试次数（retries/max_retries）及距下次重试的剩余秒数
+    （next_retry_in_seconds，按服务端时钟计算，规避客户端与服务端时钟偏差）。
     """
-    state = _load_automation_state()
-    now = _now()
-    return [
-        (task, AUTOMATION_TASK_LABELS[task], str(_task_record(state, task).get("error", "")))
-        for task in _AUTOMATION_TASKS
-        if _task_record(state, task).get("status") in _FAILED_STATUSES
-        and _same_period(_task_record(state, task), _default_task_target(task, now))
-    ]
-
-
-def automation_status_snapshot() -> dict:
-    """汇总任务状态与调度时间（供状态查看）。"""
-    state = _load_automation_state()
+    state = _load_automation_state(analysis_dir)
     now = _now()
     tasks = {}
     for task in _AUTOMATION_TASKS:
-        record = dict(_task_record(state, task))
-        if record.get("status") == "failed" and _retry_due(record, now):
-            record["retry_due"] = True
+        raw = state.get("tasks", {}).get(task)
+        if not isinstance(raw, dict):
+            continue
+        record = dict(raw)
+        attempts = int(record.get("attempts", 0) or 0)
+        retries = (
+            int(record["retries"])
+            if isinstance(record.get("retries"), int) and not isinstance(record.get("retries"), bool)
+            else max(0, attempts - 1)
+        )
+        record["retries"] = retries
+        record["max_retries"] = int(record.get("max_retries") or MAX_RETRIES)
+        if record.get("status") == "failed":
+            when = str(record.get("next_retry_at") or "")
+            if when:
+                try:
+                    target_dt = datetime.datetime.fromisoformat(when)
+                    remaining = max(0, int((target_dt - now).total_seconds()))
+                    record["next_retry_in_seconds"] = remaining
+                    if remaining == 0:
+                        record["retry_due"] = True
+                except ValueError:
+                    pass
         tasks[task] = record
     return {
         "last_check_started_at": state.get("last_check_started_at", ""),
         "last_check_completed_at": state.get("last_check_completed_at", ""),
-        "last_retry_completed_at": state.get("last_retry_completed_at", ""),
         "last_detection_at": state.get("last_detection_at", ""),
         "tasks": tasks,
     }

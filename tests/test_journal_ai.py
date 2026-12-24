@@ -128,6 +128,7 @@ class JournalAITests(unittest.TestCase):
             **self.model,
             "api_url": "https://api.deepseek.com/chat/completions",
             "temperature": 0.7,
+            "reasoning_effort": "high",
         }
 
         ai_client.call_ai("回顾", model, thinking=True, max_tokens=65536)

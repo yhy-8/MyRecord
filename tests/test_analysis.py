@@ -136,8 +136,8 @@ class AnalysisWorkflowTests(unittest.TestCase):
             prompts.append(prompt)
             return next(responses)
 
-        with patch.dict(
-            settings.CONFIG, {"retry": {"daily_summary_retry_limit": 1}}
+        with patch.object(
+            orchestrator, "_DAILY_SUMMARY_FORMAT_RETRIES", 1
         ), patch.object(orchestrator, "call_ai", side_effect=reply):
             summary, success = orchestrator.summarize_diary(
                 "2026-07-14", {"name": "mock"}
@@ -151,8 +151,8 @@ class AnalysisWorkflowTests(unittest.TestCase):
     def test_summary_rejects_json_after_retry_limit(self):
         diary = self.write_diary("2026-07-14")
         original = diary.read_text(encoding="utf-8")
-        with patch.dict(
-            settings.CONFIG, {"retry": {"daily_summary_retry_limit": 0}}
+        with patch.object(
+            orchestrator, "_DAILY_SUMMARY_FORMAT_RETRIES", 0
         ), patch.object(
             orchestrator,
             "call_ai",

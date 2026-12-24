@@ -1,8 +1,8 @@
-"""交互入口（统一单模式，共 /v /c /h /d /name /status /retry /model 八个命令）。
+"""交互入口（统一单模式，共 /v /c /h /d /name /status 六个命令）。
 
-同步规范：客户端不密集轮询云端，**同步是全自动、无感知的**。运行期间后台两个线程：
-接收线程保持长连接（长轮询挂起，扇出即拉取）+ 断线自动重连完整对账；推送线程把本地
-入队的记录入队即推、失败定期重试。输入线程只写本地 + 入队，不需要手动同步。
+同步规范：客户端通过一条常驻 SSH 子进程与服务端 `stdio` 会话交互，**同步是全自动、无感知的**。
+运行期间后台两个线程：接收线程处理服务端主动推送的变更事件并负责断线自动重连完整对账；
+推送线程把本地入队的记录/删除入队即推、失败定期重试。输入线程只写本地 + 入队，不卡顿。
 """
 
 import datetime
@@ -24,7 +24,6 @@ from .terminal import safe_input
 # 记录展示/分组统一时区：epoch 本身是无时区的绝对时间，展示不随运行机器，固定 UTC+8。
 _UTC8 = datetime.timezone(datetime.timedelta(hours=8))
 
-# 与 journal 共用同一定义（客户端内敛一处），避免两处 UTC+8 换算逻辑重复。
 today_utc8 = journal.today_utc8
 
 
@@ -41,9 +40,7 @@ def _help_text() -> str:
         "/h            帮助\n"
         "/d            删除本地当天最新一条（离线可用，正文入垃圾桶，联网后自动同步）\n"
         "/name [名字]  查看/设置设备名（自定义并永久保存；不填则显示当前名字）\n"
-        "/status       查看服务端 AI 自动任务状态\n"
-        "/retry        直接重试全部失败的服务端自动任务（顺序无关）\n"
-        "/model        永久切换服务端 AI 模型\n"
+        "/status       查看服务端今日计数与 AI 自动任务状态\n"
     )
 
 
@@ -60,9 +57,6 @@ def clear_screen() -> None:
         subprocess.run(["cls"], shell=True)
     else:
         print("\033c", end="")
-
-
-
 
 
 def resolve_date(arg: str = "") -> str:
@@ -109,9 +103,6 @@ def show_day(arg: str) -> None:
 
 _SUMMARY_RE = re.compile(r"<summary>(.*?)</summary>", re.DOTALL)
 
-# 技术标记注释（myrecord-time / myrecord-device / myrecord-tombstone-time / myrecord-record）
-# 只在文件中用于对账与去重，不参与渲染。rich 会把独立成行的注释渲染成空段落，凭空多出空行，
-# 导致条目之间间隔过大——这里在展示前先剥掉这些注释行。
 _MARKER_COMMENT_RE = re.compile(
     r"^[ \t]*<!--\s*(?:myrecord|agentrecord)[^>]*?-->[ \t]*$\n?",
     re.MULTILINE,
@@ -123,12 +114,7 @@ def _strip_marker_comments(text: str) -> str:
 
 
 def _render_day_markdown(text: str) -> str:
-    """把 `<summary>` 区域转成 blockquote，其余原样交给 Markdown 渲染。
-
-    原因：`<summary>` 是自定义标记，rich Markdown 会丢弃未知 HTML 标签内的正文；
-    转成 blockquote 后总结正文（含其中 Markdown）可被正常渲染。此外剥掉不参与渲染的
-    技术标记注释行（marker comments），避免它们被当作空段落、凭空多出空行。
-    """
+    """把 `<summary>` 区域转成 blockquote，并剥离隐藏标记注释行。"""
     text = _strip_marker_comments(text)
 
     def _to_quote(match: re.Match) -> str:
@@ -154,8 +140,6 @@ def _handle_command(client: SyncClient, text: str) -> None:
         "/d": lambda: _handle_delete(client),
         "/status": lambda: _handle_status(client),
         "/name": lambda: _handle_name(arg),
-        "/retry": lambda: _handle_retry(client),
-        "/model": lambda: _handle_model(client),
     }
     handler = handlers.get(cmd)
     if handler:
@@ -164,18 +148,27 @@ def _handle_command(client: SyncClient, text: str) -> None:
         Console().print(f"[yellow][!][/yellow] 未知命令：{cmd}（输入 /h 查看帮助）。")
 
 
+def _format_retry_wait(seconds: int | None, retry_at: str = "") -> str:
+    """把距下次重试的剩余秒数格式化为可读的中文倒计时。"""
+    if seconds is not None:
+        if seconds <= 0:
+            return "即将重试"
+        if seconds < 60:
+            return f"约 {seconds} 秒后重试"
+        total_minutes = max(1, (seconds + 30) // 60)
+        if total_minutes < 60:
+            return f"约 {total_minutes} 分钟后重试"
+        hours, minutes = divmod(total_minutes, 60)
+        if minutes == 0:
+            return f"约 {hours} 小时后重试"
+        return f"约 {hours} 小时 {minutes} 分钟后重试"
+    if retry_at:
+        return f"下次重试: {retry_at}"
+    return ""
+
+
 def _print_automation_status(automation: dict) -> None:
-    """展示自动任务逐任务状态及失败详情。
-
-    任务状态（服务端严格以文件为准判定）：
-      ok            已生成        empty         无内容（该周期无记录）
-      pending       待生成        running       正在生成
-      failed        失败（待重试）blocked       失败（已停止自动重试，需手动重试）
-      unconfigured  未配置（无AI）
-
-    失败 / 未配置时会附上原因；失败（待重试）还会附下次重试时间。注意服务端可能
-    已生成但本地历史文件尚未刷新（历史日整文件只在启动/重连完整同步时拉取）。
-    """
+    """展示自动任务逐任务状态、已重试次数及距下次重试时长。"""
     tasks = automation.get("tasks") or {}
     if not tasks:
         return
@@ -185,13 +178,11 @@ def _print_automation_status(automation: dict) -> None:
         "weekly_report": "周报",
         "monthly_report": "月报",
     }
-    status_text = {
+    simple_status = {
         "ok": "已完成",
         "empty": "无内容（该周期无记录）",
         "pending": "待生成",
         "running": "正在生成",
-        "failed": "失败（待重试）",
-        "blocked": "失败（已停止自动重试，需手动重试）",
         "unconfigured": "未配置（无AI）",
     }
     console.print("自动任务:")
@@ -200,17 +191,44 @@ def _print_automation_status(automation: dict) -> None:
             continue
         st = record.get("status", "")
         label = labels.get(task, task)
-        line = f"  {label}: {status_text.get(st, st)}"
-        detail = []
         error = str(record.get("error") or "")
-        if st in {"failed", "blocked", "unconfigured"} and error:
-            detail.append(error)
+
         if st == "failed":
-            retry_at = str(record.get("next_retry_at") or "")
-            if retry_at:
-                detail.append(f"下次重试: {retry_at}")
-        if detail:
-            line += f" — {'；'.join(detail)}"
+            retries = record.get("retries")
+            max_retries = record.get("max_retries")
+            parts = []
+            if isinstance(retries, int) and isinstance(max_retries, int) and max_retries > 0:
+                parts.append(f"已重试 {retries}/{max_retries} 次")
+            elif isinstance(retries, int):
+                parts.append(f"已重试 {retries} 次")
+            raw_sec = record.get("next_retry_in_seconds")
+            seconds = raw_sec if isinstance(raw_sec, int) and not isinstance(raw_sec, bool) else None
+            wait_text = _format_retry_wait(seconds, str(record.get("next_retry_at") or ""))
+            if wait_text:
+                parts.append(wait_text)
+            summary = f"失败（{'，'.join(parts)}）" if parts else "失败（待重试）"
+            line = f"  {label}: {summary}"
+            if error:
+                line += f" — {error}"
+            console.print(line)
+            continue
+
+        if st == "blocked":
+            retries = record.get("retries")
+            max_retries = record.get("max_retries")
+            if isinstance(retries, int) and isinstance(max_retries, int) and max_retries > 0:
+                summary = f"失败（已重试 {retries}/{max_retries} 次，已停止自动重试）"
+            else:
+                summary = "失败（已停止自动重试）"
+            line = f"  {label}: {summary}"
+            if error:
+                line += f" — {error}"
+            console.print(line)
+            continue
+
+        line = f"  {label}: {simple_status.get(st, st)}"
+        if st == "unconfigured" and error:
+            line += f" — {error}"
         console.print(line)
 
 
@@ -221,11 +239,11 @@ def _handle_status(client: SyncClient) -> None:
     except SyncError as error:
         console.print(f"[red][!][/red] {error}")
         return
-    # 条目/已删数是服务端“今天”（UTC+8）的权威计数：历史日以 Records 整文件为准，不计入（见设计基线 §4/§9）。
     console.print(f"今日条目: {status.get('entry_count')}   今日已删: {status.get('tombstone_count')}")
     ai = status.get("ai") or {}
-    if ai.get("current_model"):
-        console.print(f"AI 模型: {ai['current_model']}")
+    model_name = ai.get("model") or ai.get("current_model")
+    if model_name:
+        console.print(f"AI 模型: {model_name}")
     _print_automation_status(status.get("automation") or {})
 
 
@@ -248,11 +266,7 @@ def _handle_name(arg: str) -> None:
 
 
 def _handle_delete(client: SyncClient) -> None:
-    """离线删除本地最新一条：移除本地条目 + 写墓碑 + 正文入本地垃圾桶，并异步同步。
-
-    删除对象是**本地** ``(ts, entry_id)`` 最大的一条（不是“服务端认定的最新”），
-    因此离线也能删；删除操作入 outbox，联网后自动推送、跨端扇出。
-    """
+    """离线删除本地最新一条：移除本地条目 + 写墓碑 + 正文入本地垃圾桶，并异步同步。"""
     console = Console()
     today = today_utc8()
     entry = journal.latest_local_entry(today)
@@ -269,175 +283,108 @@ def _handle_delete(client: SyncClient) -> None:
     )
 
 
-def _handle_retry(client: SyncClient) -> None:
-    console = Console()
-    try:
-        result = client.admin_retry()
-    except SyncError as error:
-        console.print(f"[red][!][/red] 重试失败：{error}")
-        return
-    if result.get("ok"):
-        console.print(f"[green][*][/green] {result.get('message')}")
-    else:
-        console.print(f"[yellow][!][/yellow] {result.get('message')}")
-
-
-def _handle_model(client: SyncClient) -> None:
-    """永久切换服务端 AI 模型（无参数时按模型列表循环到下一个）。"""
-    console = Console()
-
-    try:
-        status = client.status()
-    except SyncError as error:
-        console.print(f"[red][!][/red] 无法读取服务端：{error}")
-        return
-    models = list((status.get("ai") or {}).get("models") or [])
-    if not models:
-        console.print("[yellow][!][/yellow] 服务端未配置模型。")
-        return
-    current = (status.get("ai") or {}).get("current_model", "")
-    try:
-        index = models.index(current)
-    except ValueError:
-        index = -1
-    name = models[(index + 1) % len(models)]
-    try:
-        result = client.admin_set_model(name)
-    except SyncError as error:
-        console.print(f"[red][!][/red] 切换失败：{error}")
-        return
-    if result.get("ok"):
-        console.print(f"[cyan][*][/cyan] {result.get('message')}")
-    else:
-        console.print(f"[yellow][!][/yellow] {result.get('message')}")
-
-
 def _write_record(client: SyncClient, text: str) -> None:
-    """本地优先写入：不要求凭据/在线，始终先落盘；随后尽力即时同步。
-
-    entry_id = 写入毫秒时间戳（即 id），所以哪怕在没有凭据、离线的情况下记录，
-    上线拿到凭据后也能被服务端按 entry_id（=时间戳）正确合并去重。
-    """
-    # ts 用毫秒精度：连续快速记录时秒级时间戳会碰撞（同秒多条），仅靠排序会被
-    # 打乱写入顺序。毫秒级让每条记录几乎都有唯一 ts，按 ts 排序即等于写入顺序。
+    """本地优先写入：始终先落盘，再非阻塞入队由后台线程推送。"""
     ts_ms = int(datetime.datetime.now().timestamp() * 1000)
     entry = {
         "entry_id": identity.make_entry_id(ts_ms),
-        "device_id": identity.device_name(),  # 设备名：本机名，用于区分设备
-        # date 用于按天分组（文件名 <date>.md），固定按 UTC+8 推导，与展示时间一致
+        "device_id": identity.device_name(),
         "date": datetime.datetime.fromtimestamp(ts_ms / 1000, tz=_UTC8).date().isoformat(),
         "ts": ts_ms,
         "tag": "",
         "text": text,
     }
     if entry["date"] != today_utc8():
-        # 过期/异常（客户端时钟已跨天或时刻异常）：客户端从不写历史日，丢弃。
         Console().print(f"[yellow][!][/yellow] 已过期（{entry['date']}），丢弃，不计入今天。")
         return
-    # 本地写入永不回滚，与同步成败无关
     journal.append_record(entry)
-    # 入队即返回：不在输入线程做网络 I/O。后台推送线程连上后自动冲刷；
-    # 启动时连不上也不影响之后每条记录的录入速度。
     client.enqueue(entry)
 
 
 def _sync_loop(client: SyncClient, synced: bool = False) -> None:
-    """接收循环（长连接）：连接成功即完整对账一次，之后长轮询接收扇出。
-
-    只负责“收”：启动/重连时完整对账（拉取镜像、历史文件、报告），之后长轮询；
-    有变化时把新报告同步到本地。“发”由独立的 flush_pending_loop 负责，两者互不
-    阻塞——长轮询挂起 25 秒期间，新记录仍能被推送线程立即发出。
-
-    ``synced`` 为 True 时表示启动时已完成过一次完整对账（避免重复），否则先做一次。
-    """
+    """后台接收循环：连上即完整对账，随后监听服务端主动推送的变更事件；断线自动重连。"""
     logger = logging.getLogger(__name__)
     while True:
         try:
             if not synced:
                 client.run_full_sync()
                 synced = True
-            changed = client.longpoll()
-            if changed:
-                # 扇出增量已应用；顺带把新报告同步到本地
+            event = client.wait_event(timeout=5.0)
+            if event is None:
+                if not client.is_connected:
+                    synced = False
+                    time.sleep(5)
+                continue
+            kind = event.get("event")
+            if kind == "today_changed":
+                client.apply_push_delta(event.get("data") or {})
+            elif kind == "reports_changed":
                 client.sync_reports()
+                client.sync_history_files()
+            elif kind == "disconnected":
+                synced = False
+                time.sleep(5)
         except Exception as error:  # noqa: BLE001 - 后台线程必须自愈，绝不退出
-            # 用 debug 而非 warning：客户端未配置 logging，warning 会经 lastResort
-            # 每 5 秒往 stderr 刷屏，干扰交互输入。
             logger.debug("sync_loop_reconnect error=%s", error)
             synced = False
             time.sleep(5)
-            continue
-        time.sleep(0.5)
 
 
 def _report_startup_status(client: SyncClient, status: dict) -> None:
-    """按「能否连到服务端」与「是否持有凭据」两个独立维度分别播报启动状态。
-
-    先真实探测（/api/health）再区分：
-      - 连接：网络/TLS 能否建立（连得上不代表有改数据权限）
-      - 凭据：是否持有 token（有凭据才能修改中心数据）
-    """
+    """按 SSH 配置与连通状态播报启动信息。"""
     console = Console()
-    if status["connected"]:
-        console.print(f"[green][*][/green] 已连接服务端：{client.base_url}（网络可达）")
+    target = status.get("target") or client.target_label
+    if status.get("connected"):
+        console.print(f"[green][*][/green] 已通过 SSH 连接服务端：{target}（后台持续同步）")
+    elif not status.get("configured", True):
+        reason = status.get("error") or "请检查 client/config.yaml"
+        console.print(f"[yellow][!][/yellow] 未配置 SSH 连接：{reason}")
+        console.print("    当前仅本地记录；填好 client/config.yaml 后重启即可自动同步。")
     else:
         reason = f"（{status['error']}）" if status.get("error") else ""
-        console.print(f"[red][!][/red] 无法连接服务端：{client.base_url}{reason}")
-    if status["has_credentials"]:
-        console.print("[green][*][/green] 凭据：已配置，可同步与修改数据（后台持续同步）")
-    else:
-        console.print("[yellow][!][/yellow] 凭据：未配置，仅本地记录；上线前请先写入 credentials.json（后台会自动重连同步）")
-    console.print(f"[dim]今天：{today_utc8()}（UTC+8，仅今天可写）[/dim]")
+        console.print(f"[red][!][/red] 无法通过 SSH 连接服务端：{target}{reason}")
+        console.print("    本地照常记录；后台将自动重连，SSH 恢复后自动同步。")
+    console.print(f"[dim]今天：{today_utc8()}（UTC+8，仅今天可写，过期未同步条目作废）[/dim]")
 
 
 def run_interactive() -> int:
-    # 不要求凭据：无凭据时仅本地记录，上线拿到凭据后再同步（本地优先）
     client = SyncClient()
+    try:
+        status = client.probe()
+        _report_startup_status(client, status)
 
-    # 先建立/确认服务端证书信任（TOFU）：用户拒绝则退出，不进入记录界面。
-    if not client.ensure_trust():
-        Console().print("[red][!][/red] 未建立服务器信任，已退出。")
-        return 2
+        synced = False
+        if status.get("connected"):
+            try:
+                client.full_sync()
+                print("启动同步完成：本地已与云端对账一致。")
+                synced = True
+            except SyncError as error:
+                Console().print(f"[yellow][!][/yellow] {error}（后台将持续尝试同步）")
 
-    # 启动先真实探测，再按两维度分别播报：能否连到服务端、是否持有凭据。
-    status = client.probe()
-    _report_startup_status(client, status)
+        _banner()
+        _show_help()
 
-    # 启动时先做一次完整同步（推送离线队列 + 拉取对账 + 同步报告）。
-    # 成败都不影响本地记录：失败交由后台持续同步线程自动重连补齐。
-    synced = False
-    if status["connected"] and status["has_credentials"]:
-        try:
-            client.full_sync()
-            print("启动同步完成：本地已与云端对账一致。")
-            synced = True
-        except SyncError as error:
-            Console().print(f"[yellow][!][/yellow] {error}（后台将持续尝试同步）")
-    else:
-        print("本地照常记录；后台将自动重连，联网且凭据就绪后自动同步。")
+        if status.get("configured", True):
+            threading.Thread(
+                target=_sync_loop, args=(client, synced), daemon=True
+            ).start()
+            threading.Thread(target=client.flush_pending_loop, daemon=True).start()
 
-    _banner()
-    _show_help()
+        while True:
+            try:
+                raw = safe_input(">> ") if sys.stdin.isatty() else input(">> ")
+            except (KeyboardInterrupt, EOFError):
+                print("系统退出。")
+                break
+            text = raw.strip()
+            if not text:
+                continue
+            if text.startswith("/"):
+                _handle_command(client, text)
+                continue
+            _write_record(client, text)
 
-    # 持续同步（无感知）：接收线程保持长连接 + 断线重连完整对账；发送线程专责 push。
-    thread = threading.Thread(
-        target=_sync_loop, args=(client, synced), daemon=True
-    )
-    thread.start()
-    threading.Thread(target=client.flush_pending_loop, daemon=True).start()
-
-    while True:
-        try:
-            raw = safe_input(">> ") if sys.stdin.isatty() else input(">> ")
-        except (KeyboardInterrupt, EOFError):
-            print("系统退出。")
-            break
-        text = raw.strip()
-        if not text:
-            continue
-        if text.startswith("/"):
-            _handle_command(client, text)
-            continue
-        _write_record(client, text)
-
-    return 0
+        return 0
+    finally:
+        client.close()

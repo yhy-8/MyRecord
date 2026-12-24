@@ -1,47 +1,58 @@
-"""客户端同步：持续/完整同步、非阻塞入队 + 后台推送、离线队列、长连接（长轮询）
-扇出即拉取、在线删除。
+"""客户端同步：基于常驻 SSH stdio 管道（JSON-Lines）的自动对账、离线队列与事件推送。
 
-同步模型：不密集轮询云端。后台**接收线程**连接成功即完整对账，之后保持一条长连接
-（长轮询挂起，服务端有更新即返回并立即应用）；记录写入只做本地入队（`enqueue`，不
-联网），由后台**推送线程**（`flush_pending_loop`）入队即推、失败定期重试。连接复用
-（HTTP/1.1 keep-alive）避免每次请求重做 TLS；断线自动重连重新完整对账。
+同步模型：
+- 客户端只维护**一条常驻 SSH 子进程**（兼容 Windows / Linux / macOS / Termux，
+  不依赖 Windows 不支持的 ControlMaster），通过 stdin/stdout 与服务端 `stdio` 子命令交互。
+- 认证与加密完全交给 OpenSSH：支持 ``mode: "config"``（复用本地 ``~/.ssh/config``）与
+  ``mode: "direct"``（显式 host/port/user/identity，强制 ``-F none``）两种独立模式。
+- 记录写入与删除只做本地落盘 + 非阻塞入队（``enqueue`` / ``enqueue_delete``），
+  由后台推送线程（``flush_pending_loop``）冲刷；后台接收线程等待服务端推送事件
+  （``today_changed`` / ``reports_changed``），断线自动重连并完整对账。
 """
 
+import collections
 import hashlib
 import json
 import logging
+import queue
+import re
+import shlex
+import subprocess
 import threading
+from pathlib import Path
 
-import requests
-import urllib3
-
+from . import config, identity, journal
 from .atomic_write import atomic_write
-
-from . import config, identity, journal, trust
 from .file_lock import file_lock
 
 
 logger = logging.getLogger(__name__)
-# 长轮询单次挂起由服务端固定 25 秒（见 hub/store.wait_for_change）；客户端请求超时
-# 固定取一个略大的值，保证服务端先响应，客户端不会先超时判为离线。
-_LONGPOLL_REQUEST_TIMEOUT = 30.0
+
+_DEFAULT_REQUEST_TIMEOUT = 30.0
+_HANDSHAKE_TIMEOUT = 15.0
+_MAX_BANNER_LINES = 64
+_SAFE_TOKEN_RE = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
 
 
 class SyncError(RuntimeError):
-    """同步失败（网络/鉴权/协议）。"""
+    """同步失败（SSH 连接、认证、协议或超时）。"""
 
 
-def _state_path():
+class ConfigError(SyncError):
+    """客户端 SSH 配置缺失或不合法。"""
+
+
+def _state_path() -> Path:
     # 以 config.yaml 所在目录为持久化基准：打包 exe 时该目录为 exe 同级（非临时 _MEIPASS），
     # 避免状态文件随进程退出被丢弃。
     return config.config_path().parent / "state.json"
 
 
-def _outbox_path():
+def _outbox_path() -> Path:
     return config.config_path().parent / "outbox.json"
 
 
-def _read_state():
+def _read_state() -> str:
     """读取本地“已见到的变更令牌”（今天文件的 sha256）；缺失/损坏回退空串。"""
     path = _state_path()
     if not path.exists():
@@ -88,139 +99,498 @@ def _load_deletes() -> list[dict]:
         return []
 
 
+# ---------- SSH 命令构造与错误分类 ----------
+
+
+def _validate_ssh_token(value: str, label: str, *, forbid_at: bool = False) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise ConfigError(f"未填写 {label}")
+    if text.startswith("-"):
+        raise ConfigError(f"{label} 不能以 '-' 开头：{text}")
+    if not _SAFE_TOKEN_RE.fullmatch(text):
+        raise ConfigError(f"{label} 不能包含空白或控制字符：{text!r}")
+    if forbid_at and "@" in text:
+        raise ConfigError(f"{label} 不能包含 '@'：{text}")
+    return text
+
+
+def build_remote_command(remote_dir: str) -> str:
+    """构造在远端执行的 POSIX sh 命令：定位服务端实际文件夹并启动 ``stdio`` 子命令。
+
+    ``remote_dir`` 为服务器上实际的服务所在文件夹（包含 ``main.py``，默认名为 ``server``，
+    支持重命名）；若指向其父目录（包含 ``server/main.py``）也兼容回退。
+    """
+    raw = str(remote_dir or "").strip()
+    if not raw:
+        raise ConfigError("未填写 ssh.remote_dir（请填服务器上实际的服务所在文件夹路径）")
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ConfigError("ssh.remote_dir 不能包含换行或控制字符")
+    if raw == "~":
+        dir_expr = '"$HOME"'
+    elif raw.startswith("~/"):
+        dir_expr = '"$HOME"/' + shlex.quote(raw[2:])
+    else:
+        dir_expr = shlex.quote(raw)
+    return (
+        f"d={dir_expr}; "
+        '[ ! -f "$d/main.py" ] && [ -f "$d/server/main.py" ] && d="$d/server"; '
+        'd=$(cd -- "$d" && pwd) || exit 1; '
+        'cd -- "$(dirname -- "$d")" || exit 1; '
+        'pkg=$(basename -- "$d"); '
+        'if [ -x "$d/.venv/bin/python" ]; then '
+        'exec "$d/.venv/bin/python" -m "$pkg.main" stdio; '
+        'else exec python3 -m "$pkg.main" stdio; fi'
+    )
+
+
+def build_ssh_command(ssh_cfg: dict) -> tuple[list[str], str, str]:
+    """按客户端 SSH 配置生成 ``(argv, display_target, manual_ssh_hint)``。
+
+    严格区分两种模式：
+    - ``config``：复用本地 ``~/.ssh/config``，只使用 ``ssh.config.host``。
+    - ``direct``：加 ``-F none`` 跳过 ``~/.ssh/config``，使用 ``ssh.direct`` 中的标准参数。
+    """
+    if not isinstance(ssh_cfg, dict):
+        raise ConfigError("缺少 client.ssh 配置")
+    mode = str(ssh_cfg.get("mode") or "config").strip().lower()
+    remote_cmd = build_remote_command(str(ssh_cfg.get("remote_dir") or ""))
+
+    base = [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]
+
+    if mode == "config":
+        cfg_section = ssh_cfg.get("config") or {}
+        alias = _validate_ssh_token(cfg_section.get("host", ""), "ssh.config.host")
+        argv = [*base, "--", alias, remote_cmd]
+        return argv, f"ssh {alias}", f"ssh {alias}"
+
+    if mode == "direct":
+        direct = ssh_cfg.get("direct") or {}
+        host = _validate_ssh_token(direct.get("host", ""), "ssh.direct.host")
+        user_raw = str(direct.get("user") or "").strip()
+        user = (
+            _validate_ssh_token(user_raw, "ssh.direct.user", forbid_at=True)
+            if user_raw
+            else ""
+        )
+        port_raw = direct.get("port")
+        port: int | None = None
+        if port_raw is not None and str(port_raw).strip() != "":
+            if isinstance(port_raw, bool):
+                raise ConfigError("ssh.direct.port 必须是 1-65535 的整数")
+            try:
+                port = int(port_raw)
+            except (TypeError, ValueError) as error:
+                raise ConfigError("ssh.direct.port 必须是 1-65535 的整数") from error
+            if not (1 <= port <= 65535):
+                raise ConfigError("ssh.direct.port 必须在 1-65535 之间")
+
+        identity_raw = str(direct.get("identity") or "").strip()
+        if identity_raw and not Path(identity_raw).is_file():
+            raise ConfigError(f"SSH 私钥文件不存在：{identity_raw}")
+
+        argv = [*base, "-F", "none"]
+        if port is not None:
+            argv += ["-p", str(port)]
+        if identity_raw:
+            argv += ["-i", identity_raw, "-o", "IdentitiesOnly=yes"]
+        target = f"{user}@{host}" if user else host
+        argv += ["--", target, remote_cmd]
+        display = f"{target}:{port}" if port is not None and port != 22 else target
+        hint_parts = ["ssh", "-F", "none"]
+        if port is not None and port != 22:
+            hint_parts += ["-p", str(port)]
+        if identity_raw:
+            hint_parts += ["-i", identity_raw]
+        hint_parts.append(target)
+        return argv, display, " ".join(hint_parts)
+
+    raise ConfigError(f"不支持的 SSH 模式：{mode}（仅支持 config 或 direct）")
+
+
+def _classify_ssh_error(stderr: str, manual_hint: str) -> str:
+    """把 SSH 原始 stderr 转成可读的中文排障提示。"""
+    text = (stderr or "").strip()
+    lower = text.lower()
+    if "host key verification failed" in lower or "remote host identification has changed" in lower:
+        hint = f"（可先在终端手动执行 `{manual_hint}` 确认主机指纹）" if manual_hint else ""
+        return f"SSH 主机指纹未信任或已变更{hint}"
+    if "permission denied" in lower:
+        return "SSH 认证失败（Permission denied），请检查免密密钥、ssh-agent 或 ssh.direct.identity"
+    if "could not resolve hostname" in lower or "name or service not known" in lower:
+        return "无法解析主机名，请检查网络或 SSH 主机配置"
+    if "connection refused" in lower:
+        return "SSH 连接被拒绝，请检查服务器 SSH 服务与端口"
+    if "connection timed out" in lower or "operation timed out" in lower or "timed out" in lower:
+        return "SSH 连接超时，网络不可达"
+    if "no module named" in lower:
+        return "远端无法加载服务端模块，请检查 ssh.remote_dir 是否指向实际的服务所在文件夹"
+    if "no such file or directory" in lower or "command not found" in lower or "not found" in lower:
+        return "远端未找到服务目录或 Python，请检查 ssh.remote_dir 与服务端部署"
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:160]
+    return "SSH 连接已断开"
+
+
+# ---------- 常驻 SSH 传输管道 ----------
+
+
+class _PendingCall:
+    def __init__(self):
+        self.event = threading.Event()
+        self.response: dict | None = None
+        self.error: Exception | None = None
+
+
+class SSHTransport:
+    """维护单条常驻 SSH（或自定义 stdio 命令）子进程，提供请求/响应与事件推送。"""
+
+    def __init__(self, command_provider):
+        """``command_provider`` 返回 ``(argv, display_target, manual_hint)``。"""
+        self._command_provider = command_provider
+        self._conn_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=32)
+        self._stderr_thread: threading.Thread | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._ready_event = threading.Event()
+        self._connected = False
+        self._next_id = 0
+        self._pending: dict[int, _PendingCall] = {}
+        self._events: queue.Queue[dict] = queue.Queue()
+        self._manual_hint = ""
+
+    @property
+    def is_connected(self) -> bool:
+        proc = self._proc
+        return self._connected and proc is not None and proc.poll() is None
+
+    def _stderr_text(self) -> str:
+        return "\n".join(self._stderr_lines)
+
+    def _fail_all_pending(self, error: Exception) -> None:
+        with self._pending_lock:
+            waiting = list(self._pending.values())
+            self._pending.clear()
+        for call in waiting:
+            call.error = error
+            call.event.set()
+
+    def _read_stderr(self, stream) -> None:
+        try:
+            for line in stream:
+                cleaned = line.rstrip("\r\n")
+                if cleaned:
+                    self._stderr_lines.append(cleaned)
+        except (OSError, ValueError):
+            pass
+
+    def _read_stdout(self, proc: subprocess.Popen) -> None:
+        was_ready = False
+        banner_skipped = 0
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    if not was_ready and banner_skipped < _MAX_BANNER_LINES:
+                        banner_skipped += 1
+                        continue
+                    logger.debug("ssh_stdio_non_json line=%r", line[:80])
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if not was_ready:
+                    if msg.get("event") == "ready":
+                        was_ready = True
+                        self._connected = True
+                        self._ready_event.set()
+                        continue
+                    # 兼容未先发 ready 的极端情形，不丢弃合法响应。
+                    if "id" in msg:
+                        was_ready = True
+                        self._connected = True
+                        self._ready_event.set()
+                if "id" in msg and msg["id"] is not None:
+                    with self._pending_lock:
+                        call = self._pending.pop(msg["id"], None)
+                    if call is not None:
+                        call.response = msg
+                        call.event.set()
+                elif "event" in msg:
+                    self._events.put(msg)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._connected = False
+            self._ready_event.set()
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.3)
+            reason = _classify_ssh_error(self._stderr_text(), self._manual_hint)
+            self._fail_all_pending(SyncError(reason))
+            if was_ready:
+                self._events.put({"event": "disconnected", "error": reason})
+
+    def ensure_connected(self, timeout: float = _HANDSHAKE_TIMEOUT) -> None:
+        with self._conn_lock:
+            if self.is_connected:
+                return
+            self._close_locked()
+            argv, _target, manual_hint = self._command_provider()
+            self._manual_hint = manual_hint
+            self._stderr_lines.clear()
+            self._ready_event = threading.Event()
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except FileNotFoundError as error:
+                raise SyncError(
+                    "本机未找到 ssh 命令，请先安装或启用 OpenSSH 客户端"
+                ) from error
+            except OSError as error:
+                raise SyncError(f"无法启动 SSH 进程：{error}") from error
+
+            self._proc = proc
+            self._stderr_thread = threading.Thread(
+                target=self._read_stderr, args=(proc.stderr,), daemon=True
+            )
+            self._stdout_thread = threading.Thread(
+                target=self._read_stdout, args=(proc,), daemon=True
+            )
+            self._stderr_thread.start()
+            self._stdout_thread.start()
+
+            ready = self._ready_event.wait(timeout=timeout)
+            if not ready or not self.is_connected:
+                self._close_locked()
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=0.3)
+                if not ready:
+                    detail = self._stderr_text().strip()
+                    reason = (
+                        _classify_ssh_error(detail, self._manual_hint)
+                        if detail
+                        else "SSH 握手超时（请检查网络、免密配置与 ssh.remote_dir）"
+                    )
+                else:
+                    reason = _classify_ssh_error(self._stderr_text(), self._manual_hint)
+                raise SyncError(reason)
+
+    def request(
+        self,
+        op: str,
+        payload: dict | None = None,
+        *,
+        device: str = "",
+        timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+    ) -> dict:
+        self.ensure_connected()
+        call = _PendingCall()
+        with self._pending_lock:
+            self._next_id += 1
+            req_id = self._next_id
+            self._pending[req_id] = call
+
+        msg = {"id": req_id, "op": op, "device": device}
+        if payload:
+            msg.update(payload)
+        line = json.dumps(msg, ensure_ascii=False) + "\n"
+
+        with self._write_lock:
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                with self._pending_lock:
+                    self._pending.pop(req_id, None)
+                self.close()
+                raise SyncError("SSH 连接已断开")
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as error:
+                with self._pending_lock:
+                    self._pending.pop(req_id, None)
+                self.close()
+                raise SyncError(f"SSH 写入失败：{error}") from error
+
+        if not call.event.wait(timeout=timeout):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            self.close()
+            raise SyncError("服务端响应超时，SSH 连接已重置")
+        if call.error is not None:
+            raise call.error
+        if call.response is None:
+            raise SyncError("服务端未返回有效响应")
+        return call.response
+
+    def wait_event(self, timeout: float = 5.0) -> dict | None:
+        try:
+            return self._events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._connected = False
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._conn_lock:
+            self._close_locked()
+        self._fail_all_pending(SyncError("SSH 连接已关闭"))
+
+
+# ---------- 同步客户端 ----------
+
+
 class SyncClient:
-    def __init__(self, server_url: str | None = None):
-        self.base_url = (server_url or config.load()["client"]["server_url"]).rstrip("/")
-        self._session: requests.Session | None = None
-        self._session_key = None
+    def __init__(self, *, command_provider=None, transport: SSHTransport | None = None):
+        """构造同步客户端。
+
+        默认按 ``client/config.yaml`` 的 ``client.ssh`` 组装本机 ``ssh`` 命令；
+        测试可传入自定义 ``command_provider``（如直接拉起本地 ``server.main stdio``）。
+        """
+        self._command_provider = command_provider or self._default_command_provider
+        self._transport = transport or SSHTransport(self._command_provider)
         # 入队信号：输入线程 enqueue 后唤醒后台推送线程，输入线程绝不做网络 I/O。
         self._outbox_event = threading.Event()
-        # 串行化 full_sync 与后台推送（两者都会 send_pending），避免并发重复推送/写库。
+        # 串行化 full_sync 与后台推送（两者都会 send_pending），避免并发重复推送。
         self._sync_lock = threading.Lock()
-        # 接收/发送两个后台线程会并发调用 _client()，加锁避免重复建 Session/互相覆盖。
-        self._session_lock = threading.Lock()
 
-    # ---------- 底层请求 ----------
+    @staticmethod
+    def _default_command_provider() -> tuple[list[str], str, str]:
+        ssh_cfg = config.load()["client"].get("ssh") or {}
+        return build_ssh_command(ssh_cfg)
 
-    def _client(self) -> requests.Session:
-        """返回按当前固定证书构造的 Session（固定证书变化时重建）。
+    @property
+    def is_connected(self) -> bool:
+        return self._transport.is_connected
 
-        已固定证书时挂 PinnedHTTPAdapter：只认这张证书（链）、不校验 IP/主机名，
-        因此自签证书 SAN 不含连接 IP 时也能正常严格校验（TOFU 首次确认后即固定）。
-        尚未固定证书时不校验（仅发生在 TOFU 确认前的探测；正常启动会先 ensure_trust）。
-        """
-        cafile = trust.pinned_cert()
-        key = str(cafile) if cafile else ""
-        with self._session_lock:
-            if self._session is not None and self._session_key == key:
-                return self._session
-            session = requests.Session()
-            if cafile:
-                session.mount("https://", trust.PinnedHTTPAdapter(str(cafile)))
-            else:
-                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-                session.verify = False
-            self._session, self._session_key = session, key
-            return session
-
-    def ensure_trust(self) -> bool:
-        """建立/确认服务端证书信任（TOFU）；返回 False 表示用户拒绝，调用方应退出。"""
-        return trust.ensure_trusted(self.base_url)
-
-    def _headers(self):
-        cred = identity.load()
-        if not cred:
-            raise SyncError("未配置凭据，仅本地记录；上线前请先写入 credentials.json。")
-        token = str(cred["token"])
-        # HTTP 头必须是 latin-1 可编码的：中文占位/误粘的串会在 requests 构造头时抛
-        # UnicodeEncodeError（不属于 RequestException，会穿透成崩溃），这里提前给出可读错误。
-        if not token.isascii():
-            raise SyncError(
-                "凭据 token 含非 ASCII 字符，请检查 credentials.json："
-                "token 应为服务端签发的随机字符串（见 credentials.example.json）。"
-            )
-        device = identity.device_name()
-        # 同上：X-Device-Id 也必须是 latin-1 可编码的；本机名可能是中文，先用 /name 设一个半角设备名。
-        if not device.isascii():
-            raise SyncError(
-                f"设备名「{device}」含非 ASCII 字符，无法作为 HTTP 头发送；"
-                "请用 /name 设置一个半角设备名（字母/数字/空格/._-）。"
-            )
-        return {
-            "Authorization": f"Bearer {token}",
-            "X-Device-Id": device,
-        }
-
-    def _request(self, method: str, path: str, *, json_body=None, timeout: float = 30.0):
+    @property
+    def target_label(self) -> str:
         try:
-            resp = self._client().request(
-                method,
-                self.base_url + path,
-                headers=self._headers(),
-                json=json_body,
-                timeout=timeout,
-            )
-        except requests.RequestException as error:
-            raise SyncError(f"无法连接服务端: {error}") from error
-        if resp.status_code == 401:
-            raise SyncError("鉴权失败：请检查客户端凭据。")
-        if resp.status_code >= 400:
-            raise SyncError(f"服务端返回 {resp.status_code}。")
-        return resp.json()
+            _argv, display, _hint = self._command_provider()
+            return display
+        except SyncError:
+            return "未配置"
 
-    def _request_payload(self, method: str, path: str, *, json_body=None, timeout: float = 30.0):
-        """返回 (status_code, json_payload)；401 抛鉴权错误，其余 HTTP 状态不抛（供 422 探测）。"""
-        try:
-            resp = self._client().request(
-                method,
-                self.base_url + path,
-                headers=self._headers(),
-                json=json_body,
-                timeout=timeout,
-            )
-        except requests.RequestException as error:
-            raise SyncError(f"无法连接服务端: {error}") from error
-        if resp.status_code == 401:
-            raise SyncError("鉴权失败：请检查客户端凭据。")
-        try:
-            payload = resp.json()
-        except ValueError:
-            payload = None
-        return resp.status_code, payload
+    def close(self) -> None:
+        self._transport.close()
+
+    # ---------- 底层 RPC ----------
+
+    def _call(
+        self,
+        op: str,
+        payload: dict | None = None,
+        *,
+        timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+    ) -> dict:
+        resp = self._transport.request(
+            op, payload, device=identity.device_name(), timeout=timeout
+        )
+        if not resp.get("ok"):
+            code = resp.get("code")
+            err = resp.get("error") or (f"服务端返回 {code}" if code else "请求失败")
+            raise SyncError(str(err))
+        return resp.get("data") if isinstance(resp.get("data"), dict) else {}
+
+    def _call_raw(
+        self,
+        op: str,
+        payload: dict | None = None,
+        *,
+        timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+    ) -> dict:
+        """返回完整响应帧（供 push 处理 422 过期拒绝）。"""
+        return self._transport.request(
+            op, payload, device=identity.device_name(), timeout=timeout
+        )
 
     # ---------- 连接探测 ----------
 
     def probe(self) -> dict:
-        """区分「能否连到服务端」与「是否持有凭据」两个独立维度。
+        """探测 SSH 配置与连通性。
 
-        - connected: 网络/TLS 是否可建立（用无需鉴权的 /api/health 探测）。
-        - has_credentials: 本地是否已写入凭据 token（能否修改数据的前提）。
-        - error: connected=False 时的失败原因。
-
-        能连上服务端不代表有改数据的凭据；有凭据也不代表当前在线——两者独立。
+        返回 ``{connected, configured, target, error}``：
+        - configured=False：``client/config.yaml`` 的 SSH 配置缺失或不合法。
+        - configured=True, connected=False：配置完整但 SSH 握手/认证/网络失败。
+        - connected=True：SSH 通道与远端 ``stdio`` 握手就绪。
         """
-        connected = False
-        error = ""
         try:
-            resp = self._client().get(
-                self.base_url + "/api/health",
-                timeout=5.0,
-            )
-            connected = resp.status_code == 200
-            if not connected:
-                error = f"服务端返回 {resp.status_code}"
-        except requests.RequestException as exc:
-            # 用简明原因，避免完整异常串（含 host/port、可能换行）撑破界面。
-            error = {
-                requests.exceptions.ConnectTimeout: "连接超时",
-                requests.exceptions.ReadTimeout: "读取超时（无响应）",
-                requests.exceptions.ConnectionError: "连接被拒绝或网络不可达",
-            }.get(type(exc), type(exc).__name__)
-        return {
-            "connected": connected,
-            "has_credentials": bool(identity.load()),
-            "error": error,
-        }
+            _argv, display, _hint = self._command_provider()
+        except ConfigError as error:
+            return {
+                "connected": False,
+                "configured": False,
+                "target": "",
+                "error": str(error),
+            }
+        try:
+            self._call("ping", timeout=_HANDSHAKE_TIMEOUT)
+            return {
+                "connected": True,
+                "configured": True,
+                "target": display,
+                "error": "",
+            }
+        except SyncError as error:
+            return {
+                "connected": False,
+                "configured": True,
+                "target": display,
+                "error": str(error),
+            }
 
     # ---------- 对账应用 ----------
 
@@ -228,18 +598,21 @@ class SyncClient:
         entries = delta.get("entries", []) or []
         tombstones = delta.get("tombstones", []) or []
         with file_lock(_state_path()):
-            # 本地“今天”文件也是权威：只补齐缺失条目、按墓碑移除，绝不整文件重写
-            # （与服务端“文件是权威”一致；对账不覆盖本地已有内容）。
             journal.apply_delta(entries, tombstones)
             _save_state(str(delta.get("token", _read_state())))
+
+    def apply_push_delta(self, delta: dict) -> None:
+        """应用服务端主动推送的今天变更事件。"""
+        if isinstance(delta, dict):
+            self._apply_delta(delta)
+
+    def wait_event(self, timeout: float = 5.0) -> dict | None:
+        return self._transport.wait_event(timeout=timeout)
 
     # ---------- push / 离线队列 ----------
 
     def _store_in_outbox(self, entry: dict) -> None:
-        """把条目写入离线队列（本地、快速，不做任何网络 I/O）。
-
-        仅“今天”（UTC+8）的条目才进队列；`date < 今天` 的过期条目不推（由 send_pending 作废）。
-        """
+        """把条目写入离线队列（本地、快速，不做任何网络 I/O）。"""
         with file_lock(_outbox_path()):
             outbox = _load_outbox()
             deletes = _load_deletes()
@@ -247,7 +620,6 @@ class SyncClient:
                 if not any(e.get("entry_id") == entry["entry_id"] for e in outbox):
                     outbox.append(entry)
             else:
-                # 过期/异常：不进队列（send_pending 也会过滤作废）。
                 logger.warning(
                     "push_new_expired skip entry_id=%s date=%s",
                     entry.get("entry_id"),
@@ -265,10 +637,7 @@ class SyncClient:
             _save_outbox(outbox, deletes)
 
     def enqueue_delete(self, entry: dict) -> None:
-        """本地入队一条删除并唤醒后台推送线程（**不联网、不阻塞**）。
-
-        ``entry`` 是被删条目（正文一并带上，即使云端从未见过它，也能进服务端垃圾桶）。
-        """
+        """本地入队一条删除并唤醒后台推送线程（**不联网、不阻塞**）。"""
         self._store_delete_in_outbox(
             {
                 "entry_id": entry["entry_id"],
@@ -279,21 +648,12 @@ class SyncClient:
         self._outbox_event.set()
 
     def enqueue(self, entry: dict) -> None:
-        """本地入队并唤醒后台推送线程（**不联网、不阻塞**）。
-
-        客户端主输入线程专用：记录先落盘、再入队即返回；能否立即推送、何时重试，
-        全部交给后台推送线程（flush_pending_loop）。即使启动时连不上服务端，
-        后续每条记录也不会因网络而卡顿。
-        """
+        """本地入队并唤醒后台推送线程（**不联网、不阻塞**）。"""
         self._store_in_outbox(entry)
         self._outbox_event.set()
 
     def flush_pending_loop(self, interval: float = 5.0) -> None:
-        """后台推送循环：入队即推；失败则每 interval 秒重试（直到成功或过期作废）。
-
-        运行在 daemon 线程，永不向外抛异常（网络/磁盘错误只记日志并保持队列）。
-        send_pending 在 outbox 为空时直接返回、不发请求，因此空转的成本极低。
-        """
+        """后台推送循环：入队即推；失败则每 interval 秒重试（直到成功或过期作废）。"""
         while True:
             self._outbox_event.wait(timeout=interval)
             self._outbox_event.clear()
@@ -301,63 +661,53 @@ class SyncClient:
                 with self._sync_lock:
                     self.send_pending()
             except Exception as error:  # noqa: BLE001 - 后台线程必须自愈，绝不退出
-                # debug 而非 warning：离线时每 interval 秒会失败一次，warning 会刷屏。
                 logger.debug("flush_pending_failed error=%s", error)
 
     def push_new(self, entry: dict) -> None:
-        """先把条目写入 outbox，再尝试立即 push。离线则留在队列。
-
-        ``enqueue`` 的非阻塞版是 cli 的默认路径；本方法保留给需要“写后即确认”的调用方。
-        """
+        """先把条目写入 outbox，再尝试立即 push。离线则留在队列。"""
         self._store_in_outbox(entry)
         try:
             self.send_pending()
         except SyncError:
-            pass  # 离线：保留队列，等待下次拉取/推送补齐
+            pass
 
     def send_pending(self) -> dict:
-        """冲刷离线队列：仅发“今天”的条目与删除；过期（date < 今天）直接作废清除。
-
-        网络请求在 outbox 锁外进行：即使服务端慢或断连，也不一直占用 outbox 锁，
-        其余线程（写入 / 后台同步）仍可继续维护离线队列。
-        """
+        """冲刷离线队列：仅发“今天”的条目与删除；过期（date != 今天）直接作废清除。"""
         with file_lock(_outbox_path()):
             outbox = _load_outbox()
             deletes = _load_deletes()
             today = journal.today_utc8()
-            # 过期作废：date != 今天的条目/删除从 outbox 永久移除（过期或异常）。
             pending = [e for e in outbox if e.get("date") == today]
             pending_deletes = [d for d in deletes if d.get("date") == today]
             if len(pending) != len(outbox) or len(pending_deletes) != len(deletes):
                 _save_outbox(pending, pending_deletes)
             if not pending and not pending_deletes:
-                return {"accepted": [], "token": _read_state(), "entries": [], "tombstones": []}
-        status, delta = self._request_payload(
-            "POST",
-            "/api/sync/push",
-            json_body={
-                "entries": pending,
-                "deletes": pending_deletes,
-                "token": _read_state(),
-            },
+                return {
+                    "accepted": [],
+                    "token": _read_state(),
+                    "entries": [],
+                    "tombstones": [],
+                }
+        resp = self._call_raw(
+            "push",
+            {"entries": pending, "deletes": pending_deletes, "token": _read_state()},
         )
-        if status >= 400 and status != 422:
-            # 404/500 等非预期，交由上层当作网络问题重试（outbox 保留）。
-            raise SyncError(f"服务端返回 {status}。")
-        rejected = set((delta or {}).get("rejected", []) or [])
-        accepted = set((delta or {}).get("accepted", []) or [])
-        # 422：服务端已处理但未入库的 id（含整批拒绝时仍已应用的删除）都要清出队列。
-        removed = rejected | accepted if status == 422 else accepted
+        ok = bool(resp.get("ok"))
+        code = resp.get("code")
+        delta = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        if not ok and code != 422:
+            raise SyncError(str(resp.get("error") or f"服务端返回 {code}"))
+        rejected = set(delta.get("rejected") or [])
+        accepted = set(delta.get("accepted") or [])
+        removed = rejected | accepted if code == 422 else accepted
         with file_lock(_outbox_path()):
-            # 只移除本次已确认处理（被接受/被拒作废）的条目与删除；
-            # 保留网络请求期间其它线程新增到 outbox 的条目。
             current = _load_outbox()
             current_deletes = _load_deletes()
             _save_outbox(
                 [e for e in current if e["entry_id"] not in removed],
                 [d for d in current_deletes if d["entry_id"] not in removed],
             )
-        if status == 422:
+        if code == 422:
             return {
                 "accepted": sorted(accepted),
                 "token": _read_state(),
@@ -371,74 +721,38 @@ class SyncClient:
     # ---------- 完整同步（启动 / 重连自动对账） ----------
 
     def full_sync(self) -> None:
-        """完整同步一次：先冲刷离线队列（只今天、丢弃过期），再拉取今天全量合并进本地，
-        再按哈希清单对历史日做整文件校验（云端权威覆盖本地），最后同步报告。
-
-        用于客户端启动链接云端、以及后台重连自动对账。拉取今天全量（不受令牌影响）
-        并只补齐本地缺失、按墓碑移除，而非依赖令牌/游标——避免「本地文件丢失」
-        时拉不到内容，也避免覆盖本地已有内容。
-        """
+        """完整同步一次：冲刷离线队列 → 拉取今天全量合并 → 历史日与垃圾桶哈希对账 → 同步报告。"""
         self.send_pending()
         self.reconcile()
         self.sync_history_files()
         self.sync_reports()
 
     def run_full_sync(self) -> None:
-        """与后台推送循环互斥地做一次完整同步（供后台接收线程/启动调用）。"""
+        """与后台推送循环互斥地做一次完整同步。"""
         with self._sync_lock:
             self.full_sync()
 
     def reconcile(self) -> None:
-        """从服务端权威状态完整对账：拉取“今天”的全部条目与墓碑，合并进本地“今天”文件。
-
-        只补齐本地缺失的条目、按墓碑移除已删条目（`apply_delta`），**不整文件重建**——
-        本地“今天”文件同样是权威，对账不做覆盖，避免抹掉本地已有内容。
-        """
-        delta = self._request("GET", "/api/sync/pull")
+        """拉取“今天”全量条目与墓碑，合并进本地“今天”文件。"""
+        delta = self._call("pull")
         self._apply_delta(delta)
-
-    # ---------- 拉取 / 长轮询 ----------
 
     def pull(self) -> None:
-        delta = self._request("GET", f"/api/sync/pull?token={_read_state()}")
-        self._apply_delta(delta)
+        self.reconcile()
 
-    def longpoll(self) -> bool:
-        """阻塞长轮询；有新数据返回 True，超时返回 False。"""
-        delta = self._request(
-            "GET",
-            f"/api/sync/longpoll?token={_read_state()}",
-            timeout=_LONGPOLL_REQUEST_TIMEOUT,
-        )
-        changed = bool(delta.get("entries") or delta.get("tombstones"))
-        self._apply_delta(delta)
-        return changed
-
-    # ---------- 删除 ----------
-
-    # ---------- 历史日整文件校验 ----------
+    # ---------- 历史日与垃圾桶整文件校验 ----------
 
     def _fetch_record_file(self, name: str) -> str | None:
-        """拉取 /api/records/<name> 整文件原文（name 为日期或特殊名 ``trash``）；异常返回 None。"""
         try:
-            resp = self._client().get(
-                self.base_url + "/api/records/" + name,
-                headers=self._headers(),
-                timeout=30.0,
-            )
-        except requests.RequestException:
+            data = self._call("records_file", {"name": name})
+        except SyncError:
             return None
-        if resp.status_code != 200:
-            return None
-        return resp.text
+        content = data.get("content")
+        return content if isinstance(content, str) else None
 
-    def _file_sha256(self, path) -> str:
-        """返回本地文件的 SHA-256；不可读/不存在返回空串（视为需要下载）。
-
-        对规范化后的文本取哈希（read_text 统一 \r\n -> \n），与服务端哈希及
-        下发字节（content.encode("utf-8")）一致，避免 Windows 客户端因写盘时
-        换行被转为 \r\n 而Hash永不收敛、启动即全量重下载历史文件。
-        """
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        """规范化换行后算 SHA-256，与服务端一致，避免 Windows CRLF 导致哈希永不收敛。"""
         try:
             return hashlib.sha256(
                 path.read_text(encoding="utf-8").encode("utf-8")
@@ -447,21 +761,15 @@ class SyncClient:
             return ""
 
     def sync_history_files(self) -> None:
-        """历史日（date < 今天）哈希清单对账：仅对哈希不同的条目整文件覆盖。
-
-        云端清单即权威全集（date + sha256）。仅当本地文件缺失或哈希与云端不同时才
-        拉取覆盖；哈希相同即跳过，避免每次启动对全部历史日做整文件下载与逐字节比对。
-        本地存在但云端不存在的历史文件（含“过期未同步的今天”被作废后残留的日子）删除。
-        """
+        """历史日（date < 今天）与垃圾桶哈希清单对账：仅哈希不同才整文件覆盖。"""
         records_dir = journal.records_dir()
         records_dir.mkdir(parents=True, exist_ok=True)
         today = journal.today_utc8()
         try:
-            data = self._request("GET", "/api/records") or {}
+            data = self._call("records_list") or {}
         except SyncError:
-            return  # 服务端不可达：保留本地，由后台重连时再校验
+            return
         cloud = {f["date"]: f["sha256"] for f in (data.get("files") or [])}
-        # 1) 覆盖：云端存在的历史日，与本地哈希比对，仅不同才拉取整文件覆盖（cloud 为准）。
         for date in sorted(cloud):
             if date == today:
                 continue
@@ -471,12 +779,8 @@ class SyncClient:
             content = self._fetch_record_file(date)
             if content is None:
                 continue
-            # 直接整文件覆盖（云端文件已含 <summary>，不保留本地 summary）。
             atomic_write(path, content)
             logger.info("history_file_overwrite date=%s", date)
-        # 1b) 单文件垃圾桶 Records/trash.md：清单里的 `trash` 字段是与云端对账的哈希，整文件覆盖。
-        #     离线删除的正文已由 send_pending 先推给服务端，云端为准不会丢；
-        #     服务端未提供 trash 哈希（如未渲染）时保留本地，不删。
         trash_sha = data.get("trash")
         if trash_sha is not None:
             trash = records_dir / "trash.md"
@@ -485,9 +789,6 @@ class SyncClient:
                 if content is not None:
                     atomic_write(trash, content)
                     logger.info("trash_file_overwrite")
-        # 2) 删除：本地存在但云端没有的文件（不保护“今天”，今天由对账/推送维护）。
-        #    date < 今天且不在云端 => 作废；date > 今天（未来日期）也不在云端 => 异常残留，一并清理。
-        #    trash.md 不是日期文件，由上面的 trash 哈希单独对账，这里跳过。
         local_files = {p.stem for p in records_dir.glob("*.md")}
         for date in sorted(local_files):
             if date == today or date == "trash":
@@ -503,64 +804,37 @@ class SyncClient:
     # ---------- 状态 ----------
 
     def status(self) -> dict:
-        return self._request("GET", "/api/status")
+        return self._call("status")
 
-    # ---------- 服务端 AI 管理 ----------
-
-    def admin_retry(self) -> dict:
-        return self._request("POST", "/api/admin/retry")
-
-    def admin_set_model(self, name: str) -> dict:
-        return self._request("POST", "/api/admin/model", json_body={"name": name})
-
-    # ---------- 报告同步（客户端本地保存完整副本） ----------
+    # ---------- 报告同步 ----------
 
     def _report_content(self, rel: str) -> str | None:
-        """拉取单个报告正文（服务端返回 Markdown 文本）。"""
         try:
-            resp = self._client().get(
-                self.base_url + "/api/reports/" + rel,
-                headers=self._headers(),
-                timeout=30.0,
-            )
-        except requests.RequestException:
+            data = self._call("report_file", {"rel": rel})
+        except SyncError:
             return None
-        if resp.status_code != 200:
-            return None
-        return resp.text
+        content = data.get("content")
+        return content if isinstance(content, str) else None
 
     def sync_reports(self) -> None:
-        """按云端报告哈希清单把报告同步到本地 AnalysisReports（不做 /v 查看）。
-
-        清单即权威全集（rel + sha256）：仅对本地副本缺失或哈希与云端不同的报告
-        拉取覆盖，未变即跳过。同一时间段只保留最新生成。云端不存在的本地
-        副本一并清理（与 records 哈希对账一致：云端为准），避免残留旧报告。
-        """
-        data = self._request("GET", "/api/reports") or {}
+        """按云端报告哈希清单把报告同步到本地 AnalysisReports（云端为准）。"""
+        data = self._call("reports_list") or {}
         cloud = {f["rel"]: f["sha256"] for f in (data.get("files") or [])}
         base = config.load()["client"]["analysis_dir"]
         base.mkdir(parents=True, exist_ok=True)
         base_resolved = base.resolve()
         for rel in sorted(cloud):
             target = (base / rel).resolve()
-            # 兜底：即使服务端返回带 ../ 的恶意相对路径，也绝不写到 analysis_dir 之外。
             if not target.is_relative_to(base_resolved):
                 logger.warning("report_path_escapes_analysis_dir rel=%s", rel)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            # 同一时间段报告只保留最新生成：本地副本哈希与云端不同（服务端重新生成、
-            # 内容更新、或本地副本损坏/不可读）才拉取覆盖，未变即跳过。
             if target.exists() and self._file_sha256(target) == cloud[rel]:
                 continue
             content = self._report_content(rel)
             if content is None:
                 continue
             atomic_write(target, content)
-        # 清理：云端已不存在的本地报告副本（云端为准）。rel 由 rglob 得到，天然在
-        # analysis_dir 内，不会删到目录之外；仅处理 .md（报告文件）。
-        # 必须用 base_resolved 做 rglob：relative_to 是逐段文本比较，而非解析后的路径比较；
-        # 未解析的 base 在 Windows 上可能是 8.3 短名（如 RUNNER~1），与 resolve() 后的
-        # 长名（runneradmin）即使指向同一目录，文本也不同，会让 relative_to 抛 ValueError。
         local = {
             p.relative_to(base_resolved).as_posix()
             for p in base_resolved.rglob("*.md")

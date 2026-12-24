@@ -39,6 +39,8 @@ from .context import (
 
 logger = logging.getLogger(__name__)
 _MAX_AGENT_INPUT_CHARACTERS = 120000
+# 每日总结单次生成内的格式修正重试次数（固定有界常数，非配置项）。
+_DAILY_SUMMARY_FORMAT_RETRIES = 2
 
 # 报告生成锁被占用（如用户正手动 `python -m server.main report`）时返回的消息。
 # 自动任务据此把该情形判为「待生成、稍后重试」，而非一次真实的生成失败。
@@ -140,10 +142,7 @@ def summarize_diary(date: str, model_config: settings.ModelDict) -> tuple[str, b
 
 【{date} 原始日记】
 {content}"""
-    try:
-        maximum_attempts = settings.retry_policy()["daily_summary_retry_limit"] + 1
-    except RuntimeError as error:
-        return f"{CONFIG_ERROR_MARKER} {error}", False
+    maximum_attempts = _DAILY_SUMMARY_FORMAT_RETRIES + 1
     current_prompt = prompt
     summary = ""
     for attempt in range(1, maximum_attempts + 1):

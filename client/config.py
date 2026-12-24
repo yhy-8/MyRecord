@@ -1,4 +1,4 @@
-"""客户端配置：服务器地址、数据目录与轮询间隔。"""
+"""客户端配置：SSH 连接（config/direct 两种模式）、本地数据目录与设备名。"""
 
 import re
 import sys
@@ -8,11 +8,28 @@ import yaml
 
 from .atomic_write import atomic_write
 
+_SSH_CONFIG_DEFAULTS = {
+    "host": "",
+}
+
+_SSH_DIRECT_DEFAULTS = {
+    "host": "",
+    "port": 22,
+    "user": "",
+    "identity": "",
+}
+
+_SSH_DEFAULTS = {
+    "mode": "config",
+    "remote_dir": "",
+    "config": _SSH_CONFIG_DEFAULTS,
+    "direct": _SSH_DIRECT_DEFAULTS,
+}
+
 _DEFAULTS = {
-    "server_url": "https://localhost:8765",
+    "ssh": _SSH_DEFAULTS,
     "records_dir": "../Records",
     "analysis_dir": "../AnalysisReports",
-    "verify": "",
     "device_name": "",
 }
 
@@ -21,13 +38,16 @@ def config_path() -> Path:
     """返回客户端 config.yaml 路径。
 
     PyInstaller 单文件 exe 运行时，__file__ 指向临时解压目录 _MEIPASS，退出即被删除；
-    若把配置/数据写在那里会全部丢失，且用户改不到 exe 旁的配置。
-    因此打包后优先读 exe 同级目录的 config.yaml（build.yml 已把 client/config.yaml
-    拷贝到 dist/ 即 exe 旁），保证配置可改、数据目录持久。
+    因此打包后优先读 exe 同级目录的 config.yaml，保证配置可改、数据目录持久。
     """
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent / "config.yaml"
     return Path(__file__).resolve().parent / "config.yaml"
+
+
+def _resolve_path(raw: str, base: Path) -> Path:
+    p = Path(raw).expanduser()
+    return ((base / p) if not p.is_absolute() else p).resolve()
 
 
 def load() -> dict:
@@ -40,22 +60,47 @@ def load() -> dict:
             value = {}
         if isinstance(value, dict) and isinstance(value.get("client"), dict):
             raw = value["client"]
-    merged = dict(_DEFAULTS)
-    for key in _DEFAULTS:
-        if key in raw:
-            merged[key] = raw[key]
-    # 相对路径以 client/ 为基准（默认 ../Records、../AnalysisReports 指向 client 同级目录）。
-    # resolve() 把 `..` 归一化为绝对路径，避免后续文件操作残留 `..`。
+
     base = config_path().parent
-    for key in ("records_dir", "analysis_dir"):
-        p = Path(str(merged[key]))
-        merged[key] = ((base / p) if not p.is_absolute() else p).resolve()
-    # verify 指向证书文件时同样以 client/ 为基准解析，使 TOFU 落盘后写的
-    # 相对路径 `./server.crt` 不依赖启动时的工作目录。
-    verify = str(merged.get("verify") or "").strip()
-    if verify:
-        p = Path(verify)
-        merged["verify"] = str(((base / p) if not p.is_absolute() else p).resolve())
+
+    # 合并 SSH 段（严格区分 mode: "config" 与 mode: "direct" 两种子段）。
+    raw_ssh = raw.get("ssh") if isinstance(raw.get("ssh"), dict) else {}
+    raw_ssh_cfg = (
+        raw_ssh.get("config") if isinstance(raw_ssh.get("config"), dict) else {}
+    )
+    raw_ssh_direct = (
+        raw_ssh.get("direct") if isinstance(raw_ssh.get("direct"), dict) else {}
+    )
+
+    ssh_cfg = {
+        "host": str(raw_ssh_cfg.get("host") or "").strip(),
+    }
+    direct_identity = str(raw_ssh_direct.get("identity") or "").strip()
+    if direct_identity:
+        direct_identity = str(_resolve_path(direct_identity, base))
+    ssh_direct = {
+        "host": str(raw_ssh_direct.get("host") or "").strip(),
+        "port": raw_ssh_direct.get("port", _SSH_DIRECT_DEFAULTS["port"]),
+        "user": str(raw_ssh_direct.get("user") or "").strip(),
+        "identity": direct_identity,
+    }
+    ssh_merged = {
+        "mode": str(raw_ssh.get("mode") or _SSH_DEFAULTS["mode"]).strip().lower(),
+        "remote_dir": str(raw_ssh.get("remote_dir") or "").strip(),
+        "config": ssh_cfg,
+        "direct": ssh_direct,
+    }
+
+    records_raw = str(raw.get("records_dir", _DEFAULTS["records_dir"]))
+    analysis_raw = str(raw.get("analysis_dir", _DEFAULTS["analysis_dir"]))
+    device_name = str(raw.get("device_name") or "").strip()
+
+    merged = {
+        "ssh": ssh_merged,
+        "records_dir": _resolve_path(records_raw, base),
+        "analysis_dir": _resolve_path(analysis_raw, base),
+        "device_name": device_name,
+    }
     return {"client": merged}
 
 
@@ -72,7 +117,7 @@ def _set_client_scalar(key: str, value: str) -> None:
     quoted = f'"{value}"'
     if path.exists():
         text = path.read_text(encoding="utf-8")
-        line = re.compile(rf"(?m)^(\s*{re.escape(key)}:\s*)(.*?)(\s*#.*)?$")
+        line = re.compile(rf"(?m)^(  {re.escape(key)}:\s*)(.*?)(\s*#.*)?$")
         new_text, count = line.subn(
             lambda match: f"{match.group(1)}{quoted}{match.group(3) or ''}", text, count=1
         )
@@ -85,16 +130,7 @@ def _set_client_scalar(key: str, value: str) -> None:
                 new_text = text.rstrip("\n") + f"\nclient:\n  {key}: {quoted}\n"
         atomic_write(path, new_text)
         return
-    server_url = load()["client"]["server_url"]
-    atomic_write(path, f'client:\n  server_url: "{server_url}"\n  {key}: {quoted}\n')
-
-
-def set_verify(value: str) -> None:
-    """把 config.yaml 的 ``client.verify`` 设为 ``value``。
-
-    供客户端 TOFU 固定证书后自动指向 ``client/server.crt`` 使用。
-    """
-    _set_client_scalar("verify", value)
+    atomic_write(path, f"client:\n  {key}: {quoted}\n")
 
 
 def set_device_name(value: str) -> None:

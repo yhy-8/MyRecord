@@ -4,45 +4,26 @@
 # 运行时读取的是 `config.yaml`（本项目已把它 gitignore，不纳入版本库）。
 # 使用方式（请一定执行）：
 #   1. 把本模板复制为 `config.yaml`：cp config.example.yaml config.yaml
-#   2. 在 `config.yaml` 中填入你的模型 API Key（见下方 models 的 api_key）。
+#   2. 在 `config.yaml` 中填入你的模型 API Key（见下方 model.api_key）。
 #   `config.yaml` 只在服务端本地，不要提交/分享（里面含你的密钥）。
 #
-# 若你在跑 `python -m server.main run` 前忘了生成 `config.yaml`，服务端仍能启动，
-# 但会缺少模型配置、无 AI 能力（仅本地同步/查看）；请按上面两步补上即可。
+# 服务端不监听任何网络端口：客户端通过 SSH 调起 `server.main stdio` 同步数据；
+# 常驻进程（`server.main run`）仅负责后台 AI 自动任务与每周自动备份。
 # ==========================================================================
 
 server:
-  host: "0.0.0.0"     # 监听地址
-  port: 8765          # 监听端口
-  data_dir: "./data"  # 服务端数据空间（records/analysis/automation 状态/垃圾桶）
-  # 自签 TLS 直连：`python -m server.main cert` 生成 ./data/tls/*.crt/.key，
-  # 服务端固定从该位置读取（此处不配置证书路径，无需手动填写/分离保管）。
+  data_dir: "./data"  # 服务端数据空间（Records/AnalysisReports/Log）
 
-# ---- 云端 AI（模型配置）----
+# ---- 云端 AI（单模型配置）----
 # 模型密钥（api_key）只在服务端本地；不入数据空间、不入日志。
-# json_mode：模型是否支持 JSON 输出（仅当某个 Agent 显式开启 structured_output 且模型
-# 声明 json_mode 时才会作为 response_format 下发）。周/月报 Agent 采用「纯文本 + 中控
-# 确定性校验」路径（见 Docs/设计基线.md §8.4-8.5），不依赖此开关；此处保留是为通用模型能力校验。
-models:
-  - name: deepseek-v4-pro
-    model_id: deepseek-v4-pro
-    json_mode: true
-    api_url: https://api.deepseek.com/chat/completions
-    api_key: ""       # ← 在这里填入你的模型 API Key（服务端唯一的模型密钥）
-
-  - name: deepseek-v4-flash
-    model_id: deepseek-v4-flash
-    json_mode: true
-    api_url: https://api.deepseek.com/chat/completions
-    api_key: ""       # ← 在这里填入你的模型 API Key
-
-current_model: "deepseek-v4-pro"
-
-# 三种 AI 内容各自的自动重试次数（重试 limit 次，共执行 limit+1 次；默认 2）。
-retry:
-  daily_summary_retry_limit: 2
-  weekly_report_retry_limit: 2
-  monthly_report_retry_limit: 2
+# 服务端只允许配置一个模型；失败重试策略固定内置（1分→5分→15分→30分→每小时，共 24 次，跨度 >20 小时）。
+model:
+  name: "deepseek-chat"              # 展示名（可选，留空默认同 model_id）
+  model_id: "deepseek-chat"          # 请求接口时发送的模型标识
+  json_mode: true
+  reasoning_effort: "high"           # thinking 深度（按所选模型/厂商支持的值填写，如 low/medium/high；留空不下发，仅周/月报等开启 thinking 的任务生效）
+  api_url: "https://api.deepseek.com/chat/completions"
+  api_key: ""                        # ← 在这里填入你的模型 API Key（服务端唯一的模型密钥）
 
 automation:
   enabled: true

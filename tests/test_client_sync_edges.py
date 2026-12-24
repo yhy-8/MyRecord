@@ -1,9 +1,6 @@
-"""client/sync.py 的异常与边界路径测试（在线删除、鉴权、网络、422 拒绝、报告清理）。
+"""client/sync.py 的 SSH 命令构造、错误分类、离线队列、422 拒绝与历史同步边界测试。"""
 
-这些是真实使用中会触发的路径：断网、鉴权失败、服务端拒绝批次、历史日网络错误、
-本地报告清理、删除非今天。用 mock 隔离网络，避免依赖真实服务端可用性。
-"""
-
+import sys
 import tempfile
 import threading
 import time
@@ -15,7 +12,15 @@ from client import config as client_config
 from client import identity as client_identity
 from client import journal
 from client import sync
-from client.sync import SyncClient, SyncError
+from client.sync import (
+    ConfigError,
+    SSHTransport,
+    SyncClient,
+    SyncError,
+    _classify_ssh_error,
+    build_remote_command,
+    build_ssh_command,
+)
 
 _TODAY = journal.today_utc8()
 _YESTERDAY = "2000-01-01"
@@ -26,20 +31,170 @@ def _tmp(prefix):
 
 
 def _cfg(records_dir, analysis_dir):
-    return {"client": {"server_url": "http://127.0.0.1:1",
-                       "records_dir": records_dir,
-                       "analysis_dir": analysis_dir,
-                       "verify": ""}}
+    return {
+        "client": {
+            "ssh": {
+                "mode": "config",
+                "remote_dir": "/opt/server",
+                "config": {"host": "mybox"},
+                "direct": {"host": "", "port": 22, "user": "", "identity": ""},
+            },
+            "device_name": "edge-host",
+            "records_dir": records_dir,
+            "analysis_dir": analysis_dir,
+        }
+    }
 
 
-class _Resp:
-    def __init__(self, status_code=200, data=None, text=""):
-        self.status_code = status_code
-        self._data = data
-        self.text = text
+class SSHCommandBuilderTests(unittest.TestCase):
+    """严格区分 config（复用 ~/.ssh/config）与 direct（显式标准 SSH 参数）两种模式。"""
 
-    def json(self):
-        return self._data
+    def test_config_mode_reuses_ssh_config_alias(self):
+        argv, display, hint = build_ssh_command(
+            {
+                "mode": "config",
+                "remote_dir": "/opt/myrecord_srv",
+                "config": {"host": "myrecord"},
+                "direct": {"host": "ignored", "port": 9999, "user": "ignored", "identity": ""},
+            }
+        )
+        self.assertEqual("ssh", argv[0])
+        self.assertIn("BatchMode=yes", argv)
+        self.assertIn("ServerAliveInterval=15", argv)
+        self.assertNotIn("-F", argv)
+        self.assertNotIn("-p", argv)
+        self.assertNotIn("-i", argv)
+        self.assertEqual(["--", "myrecord"], argv[-3:-1])
+        self.assertIn("/opt/myrecord_srv", argv[-1])
+        self.assertEqual("ssh myrecord", display)
+        self.assertEqual("ssh myrecord", hint)
+
+    def test_direct_mode_ignores_ssh_config_and_passes_explicit_params(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "id_ed25519"
+            key.write_text("dummy", encoding="utf-8")
+            argv, display, hint = build_ssh_command(
+                {
+                    "mode": "direct",
+                    "remote_dir": "~/my_srv",
+                    "config": {"host": "ignored-alias"},
+                    "direct": {
+                        "host": "1.2.3.4",
+                        "port": 2222,
+                        "user": "ubuntu",
+                        "identity": str(key),
+                    },
+                }
+            )
+        self.assertIn("-F", argv)
+        self.assertEqual("none", argv[argv.index("-F") + 1])
+        self.assertEqual("2222", argv[argv.index("-p") + 1])
+        self.assertEqual(str(key), argv[argv.index("-i") + 1])
+        self.assertIn("IdentitiesOnly=yes", argv)
+        self.assertEqual(["--", "ubuntu@1.2.3.4"], argv[-3:-1])
+        self.assertIn('"$HOME"/', argv[-1])
+        self.assertEqual("ubuntu@1.2.3.4:2222", display)
+        self.assertIn("-F none", hint)
+
+    def test_rejects_option_injection_and_missing_fields(self):
+        with self.assertRaises(ConfigError):
+            build_ssh_command({"mode": "config", "remote_dir": "", "config": {"host": "x"}})
+        with self.assertRaises(ConfigError):
+            build_ssh_command(
+                {"mode": "config", "remote_dir": "/srv", "config": {"host": "-oProxyCommand=evil"}}
+            )
+        with self.assertRaises(ConfigError):
+            build_ssh_command(
+                {"mode": "direct", "remote_dir": "/srv", "direct": {"host": "1.2.3.4", "port": 99999}}
+            )
+        with self.assertRaises(ConfigError):
+            build_ssh_command(
+                {
+                    "mode": "direct",
+                    "remote_dir": "/srv",
+                    "direct": {"host": "1.2.3.4", "identity": "/nonexistent/key"},
+                }
+            )
+        with self.assertRaises(ConfigError):
+            build_ssh_command({"mode": "bogus", "remote_dir": "/srv"})
+
+    def test_remote_command_handles_renamed_service_dir_and_quoting(self):
+        cmd = build_remote_command("/opt/my record's dir")
+        self.assertIn('pkg=$(basename -- "$d")', cmd)
+        self.assertIn('-m "$pkg.main" stdio', cmd)
+        self.assertIn(".venv/bin/python", cmd)
+
+    def test_remote_command_executes_real_renamed_service_dir_on_posix(self):
+        """在 POSIX 下用真实 /bin/sh 验证重命名后的服务文件夹能通过 build_remote_command 拉起 stdio 并 ping 通。"""
+        if sys.platform == "win32":
+            self.skipTest("仅在 POSIX 上用 /bin/sh 验证远端命令")
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            renamed = Path(tmp) / "myrecord_srv"
+            shutil.copytree(
+                Path(__file__).resolve().parent.parent / "server",
+                renamed,
+                ignore=shutil.ignore_patterns("__pycache__", "data", "config.yaml", ".venv"),
+            )
+            remote_cmd = build_remote_command(str(renamed))
+            transport = SSHTransport(lambda: (["/bin/sh", "-c", remote_cmd], "sh", "sh"))
+            try:
+                resp = transport.request("ping", timeout=5.0)
+                self.assertTrue(resp["ok"])
+            finally:
+                transport.close()
+
+
+class SSHErrorClassificationTests(unittest.TestCase):
+    def test_classifies_common_ssh_failures(self):
+        self.assertIn(
+            "指纹",
+            _classify_ssh_error("Host key verification failed.", "ssh mybox"),
+        )
+        self.assertIn(
+            "ssh mybox",
+            _classify_ssh_error("Host key verification failed.", "ssh mybox"),
+        )
+        self.assertIn(
+            "认证失败",
+            _classify_ssh_error("Permission denied (publickey).", "ssh mybox"),
+        )
+        self.assertIn(
+            "连接被拒绝",
+            _classify_ssh_error("ssh: connect to host x port 22: Connection refused", "ssh x"),
+        )
+        self.assertIn(
+            "超时",
+            _classify_ssh_error("Connection timed out", "ssh x"),
+        )
+        self.assertIn(
+            "remote_dir",
+            _classify_ssh_error("ModuleNotFoundError: No module named 'foo.main'", "ssh x"),
+        )
+
+
+class SSHTransportEdgeTests(unittest.TestCase):
+    def test_missing_ssh_binary_raises_clear_sync_error(self):
+        transport = SSHTransport(lambda: (["__definitely_no_such_ssh_bin__"], "ssh x", "ssh x"))
+        with self.assertRaises(SyncError) as ctx:
+            transport.ensure_connected(timeout=2.0)
+        self.assertIn("未找到 ssh 命令", str(ctx.exception))
+
+    def test_skips_banner_noise_before_ready_frame(self):
+        script = (
+            "import json, sys; "
+            "print('Welcome banner line', flush=True); "
+            "print(json.dumps({'event': 'ready', 'version': 1}), flush=True); "
+            "req = json.loads(sys.stdin.readline()); "
+            "print(json.dumps({'id': req['id'], 'ok': True, 'data': {'ok': True}}), flush=True)"
+        )
+        transport = SSHTransport(lambda: ([sys.executable, "-u", "-c", script], "ssh x", "ssh x"))
+        try:
+            resp = transport.request("ping", timeout=3.0)
+            self.assertTrue(resp["ok"])
+        finally:
+            transport.close()
 
 
 class SyncClientEdgeBase(unittest.TestCase):
@@ -56,15 +211,15 @@ class SyncClientEdgeBase(unittest.TestCase):
             patch.object(sync, "_state_path", return_value=state / "state.json"),
             patch.object(sync, "_outbox_path", return_value=state / "outbox.json"),
             patch.object(client_config, "load", return_value=self.config),
-            patch.object(client_identity, "load", return_value={"token": "tok"}),
             patch.object(client_identity, "device_name", return_value="edge-host"),
         ]
         for p in self.patches:
             p.start()
-        self.client = SyncClient(server_url="http://127.0.0.1:1")
+        self.client = SyncClient(command_provider=lambda: (["true"], "ssh x", "ssh x"))
         self.records = records
 
     def tearDown(self):
+        self.client.close()
         for p in reversed(self.patches):
             p.stop()
 
@@ -74,144 +229,62 @@ class SyncClientEdgeBase(unittest.TestCase):
         return path
 
 
-class RequestErrorTests(SyncClientEdgeBase):
-    @patch("client.sync.requests.Session.request", side_effect=sync.requests.ConnectionError("refused"))
-    def test_request_connection_error_raises_sync_error(self, _req):
-        with self.assertRaises(SyncError) as ctx:
-            self.client._request("GET", "/api/status")
-        self.assertIn("无法连接服务端", str(ctx.exception))
-
-    @patch("client.sync.requests.Session.request", return_value=_Resp(401))
-    def test_request_401_raises_auth_failure(self, _req):
-        with self.assertRaises(SyncError) as ctx:
-            self.client._request("GET", "/api/status")
-        self.assertIn("鉴权失败", str(ctx.exception))
-
-    @patch("client.sync.requests.Session.request", return_value=_Resp(500))
-    def test_request_500_raises_server_error(self, _req):
-        with self.assertRaises(SyncError) as ctx:
-            self.client._request("GET", "/api/status")
-        self.assertIn("500", str(ctx.exception))
-
-    @patch("client.sync.requests.Session.request", side_effect=sync.requests.ConnectTimeout("t"))
-    def test_request_payload_network_error_raises(self, _req):
-        with self.assertRaises(SyncError):
-            self.client._request_payload("POST", "/api/sync/push", json_body={})
-
-    @patch("client.sync.requests.Session.request", return_value=_Resp(401))
-    def test_request_payload_401_raises_auth_failure(self, _req):
-        with self.assertRaises(SyncError):
-            self.client._request_payload("POST", "/api/sync/push", json_body={})
-
-    @patch("client.sync.requests.Session.request", return_value=_Resp(200, None))
-    def test_request_payload_non_json_returns_none(self, _req):
-        status, payload = self.client._request_payload("GET", "/api/status")
-        self.assertEqual(200, status)
-        self.assertIsNone(payload)
-
-
-class HeadersValidationTests(SyncClientEdgeBase):
-    def test_non_ascii_token_raises_sync_error_not_crash(self):
-        # 复制样板时若 token 仍是中文占位/误粘中文，requests 构造头会抛 UnicodeEncodeError。
-        # 这里应提前转成可处理的 SyncError，而不是崩栈。
-        with patch.object(client_identity, "load", return_value={"token": "中文占位"}):
-            with self.assertRaises(SyncError) as ctx:
-                self.client._headers()
-        self.assertIn("非 ASCII", str(ctx.exception))
-
-    def test_ascii_token_ok(self):
-        self.assertEqual("Bearer tok", self.client._headers()["Authorization"])
-
-    def test_non_ascii_device_name_raises_sync_error_not_crash(self):
-        # 本机名可能是中文，此时 X-Device-Id 同样会让 requests 抛 UnicodeEncodeError；
-        # 应提前转成可读的 SyncError，提示用 /name 设置半角设备名。
-        with patch.object(client_identity, "device_name", return_value="我的电脑"):
-            with self.assertRaises(SyncError) as ctx:
-                self.client._headers()
-        self.assertIn("/name", str(ctx.exception))
-
-
-class ProbeTests(SyncClientEdgeBase):
-    @patch("client.sync.requests.Session.get", return_value=_Resp(503))
-    def test_probe_non_200_reports_error(self, _get):
-        result = self.client.probe()
-        self.assertFalse(result["connected"])
-        self.assertIn("503", result["error"])
-
-    @patch("client.sync.requests.Session.get", side_effect=sync.requests.ConnectionError("down"))
-    def test_probe_connection_error_sets_compact_message(self, _get):
-        result = self.client.probe()
-        self.assertFalse(result["connected"])
-        self.assertIn("连接被拒绝或网络不可达", result["error"])
-
-
 class SendPendingTests(SyncClientEdgeBase):
-    def _outbox(self, entries):
-        sync._save_outbox(entries)
-
-    @patch("client.sync.requests.Session.request")
-    def test_send_pending_422_drops_rejected_keeps_others(self, req):
-        # 服务端拒绝批次：rejected 里的 id 作废移除，其余保留
-        self._outbox([
-            {"entry_id": "a", "date": _TODAY, "text": "x"},
-            {"entry_id": "b", "date": _TODAY, "text": "y"},
-        ])
-        req.return_value = _Resp(
-            422, {"ok": False, "error": "expired", "rejected": ["a"]}
+    def test_send_pending_422_drops_rejected_keeps_others(self):
+        sync._save_outbox(
+            [
+                {"entry_id": "a", "date": _TODAY, "text": "x"},
+                {"entry_id": "b", "date": _TODAY, "text": "y"},
+            ]
         )
+        self.client._call_raw = lambda op, payload=None: {
+            "ok": False,
+            "code": 422,
+            "error": "expired",
+            "data": {"rejected": ["a"], "accepted": []},
+        }
         result = self.client.send_pending()
         self.assertEqual(["a"], result.get("rejected"))
-        remaining = sync._load_outbox()
-        self.assertEqual(["b"], [e["entry_id"] for e in remaining])
-        # 未调用 _apply_delta（422 不走正常对账）
+        self.assertEqual(["b"], [e["entry_id"] for e in sync._load_outbox()])
         self.assertEqual("", sync._read_state())
 
-    @patch("client.sync.requests.Session.request")
-    def test_send_pending_404_raises_server_error_and_keeps_outbox(self, req):
-        self._outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
-        req.return_value = _Resp(404)
+    def test_send_pending_500_raises_and_keeps_outbox(self):
+        sync._save_outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
+        self.client._call_raw = lambda op, payload=None: {
+            "ok": False,
+            "code": 500,
+            "error": "boom",
+        }
         with self.assertRaises(SyncError):
             self.client.send_pending()
-        # outbox 保留，等待下次重试
         self.assertEqual(1, len(sync._load_outbox()))
 
-    @patch("client.sync.requests.Session.request")
-    def test_send_pending_200_removes_accepted(self, req):
-        self._outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
-        req.return_value = _Resp(200, {
-            "accepted": ["a"], "token": "hash1", "entries": [], "tombstones": [],
-        })
+    def test_send_pending_200_removes_accepted(self):
+        sync._save_outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
+        self.client._call_raw = lambda op, payload=None: {
+            "ok": True,
+            "data": {"accepted": ["a"], "token": "hash1", "entries": [], "tombstones": []},
+        }
         self.client.send_pending()
         self.assertEqual([], sync._load_outbox())
         self.assertEqual("hash1", sync._read_state())
 
 
 class EnqueueNonBlockingTests(SyncClientEdgeBase):
-    """enqueue 只写队列 + 唤醒信号，绝不在调用线程做网络 I/O。"""
-
-    def test_enqueue_writes_outbox_and_signals_without_network(self):
+    def test_enqueue_writes_outbox_without_touching_transport(self):
         entry = {"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"}
-        with patch.object(
-            sync.requests.Session, "request", side_effect=AssertionError("不应触网")
-        ):
-            self.client.enqueue(entry)
+        self.client._call_raw = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触网"))
+        self.client.enqueue(entry)
+        self.client.enqueue(entry)
         self.assertEqual(["a"], [e["entry_id"] for e in sync._load_outbox()])
         self.assertTrue(self.client._outbox_event.is_set())
 
-    def test_enqueue_dedupes_same_entry_id(self):
-        entry = {"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"}
-        self.client.enqueue(entry)
-        self.client.enqueue(entry)
-        self.assertEqual(1, len(sync._load_outbox()))
-
-    @patch("client.sync.requests.Session.request")
-    def test_flush_pending_loop_sends_queued_entry(self, req):
-        req.return_value = _Resp(
-            200, {"accepted": ["a"], "token": "hash1", "entries": [], "tombstones": []}
-        )
-        self.client.enqueue(
-            {"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"}
-        )
+    def test_flush_pending_loop_sends_queued_entry(self):
+        self.client._call_raw = lambda op, payload=None: {
+            "ok": True,
+            "data": {"accepted": ["a"], "token": "hash1", "entries": [], "tombstones": []},
+        }
+        self.client.enqueue({"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"})
         thread = threading.Thread(
             target=self.client.flush_pending_loop, kwargs={"interval": 0.02}, daemon=True
         )
@@ -224,105 +297,74 @@ class EnqueueNonBlockingTests(SyncClientEdgeBase):
 
 
 class OutboxDeleteTests(SyncClientEdgeBase):
-    """离线删除进入 outbox deletes：随 push 发送、按 accepted/rejected 清理、过期作废。"""
+    def test_send_pending_pushes_delete_and_clears(self):
+        seen = {}
 
-    @patch("client.sync.requests.Session.request")
-    def test_send_pending_pushes_delete_and_clears(self, req):
-        entry = {"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"}
-        self.client.enqueue_delete(entry)
-        req.return_value = _Resp(
-            200, {"accepted": ["d1"], "token": "hash1", "entries": [], "tombstones": []}
-        )
+        def fake_raw(op, payload=None):
+            seen["payload"] = payload
+            return {"ok": True, "data": {"accepted": ["d1"], "token": "h1", "entries": [], "tombstones": []}}
+
+        self.client._call_raw = fake_raw
+        self.client.enqueue_delete({"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"})
         self.client.send_pending()
         self.assertEqual([], sync._load_deletes())
-        body = req.call_args.kwargs.get("json")
-        self.assertEqual(["d1"], [d["entry_id"] for d in body["deletes"]])
-        self.assertEqual([], body["entries"])
+        self.assertEqual(["d1"], [d["entry_id"] for d in seen["payload"]["deletes"]])
 
     def test_send_pending_drops_expired_delete_without_network(self):
         sync._save_outbox([], [{"entry_id": "old", "date": "2000-01-01", "entry": {}}])
-        with patch.object(
-            sync.requests.Session, "request", side_effect=AssertionError("不应触网")
-        ):
-            self.client.send_pending()
-        self.assertEqual([], sync._load_deletes())
-
-    @patch("client.sync.requests.Session.request")
-    def test_send_pending_422_removes_accepted_and_rejected_deletes(self, req):
-        self.client.enqueue_delete({"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"})
-        self.client.enqueue_delete({"entry_id": "d2", "date": _TODAY, "ts": 6, "text": "y"})
-        # 服务端批内有效删除已应用（accepted），同时存在过期删除（rejected）
-        req.return_value = _Resp(
-            422, {"ok": False, "error": "expired", "accepted": ["d1"], "rejected": ["d2"]}
-        )
+        self.client._call_raw = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触网"))
         self.client.send_pending()
         self.assertEqual([], sync._load_deletes())
 
 
 class HistorySyncErrorTests(SyncClientEdgeBase):
-    @patch("client.sync.requests.Session.request")
-    def test_sync_history_files_pulls_trash_file(self, req):
-        """清单里的 trash 哈希不同时，客户端整文件拉取 Records/trash.md。"""
+    def test_sync_history_files_pulls_trash_file(self):
+        def fake_call(op, payload=None):
+            if op == "records_list":
+                return {"files": [], "trash": "deadbeef"}
+            if op == "records_file" and payload == {"name": "trash"}:
+                return {"name": "trash", "content": "<!-- myrecord-time:1 -->\n**08:00:** 已删\n\n"}
+            raise SyncError("not found")
 
-        def respond(method, url, **kwargs):
-            if url.endswith("/api/records"):
-                return _Resp(200, {"files": [], "trash": "deadbeef"})
-            if url.endswith("/api/records/trash"):
-                return _Resp(200, text="<!-- myrecord-time:1 -->\n**08:00:** 已删\n\n")
-            return _Resp(404)
-
-        req.side_effect = respond
+        self.client._call = fake_call
         self.client.sync_history_files()
-        trash = self.records / "trash.md"
-        self.assertTrue(trash.exists())
-        self.assertIn("已删", trash.read_text(encoding="utf-8"))
+        self.assertIn("已删", (self.records / "trash.md").read_text(encoding="utf-8"))
 
-    @patch("client.sync.requests.Session.request", side_effect=sync.requests.ConnectionError("down"))
-    def test_sync_history_files_survives_network_error(self, req):
-        # 服务端不可达：保留本地历史文件，不抛异常、不误删
+    def test_sync_history_files_survives_error_and_keeps_empty_sha(self):
         path = self._write_local(_YESTERDAY, "# old\n内容")
+        self.client._call = lambda *a, **k: (_ for _ in ()).throw(SyncError("down"))
         self.client.sync_history_files()
-        # 服务端不可达：保留本地历史文件，不误删、不抛异常
         self.assertTrue(path.exists())
 
-    @patch("client.sync.requests.Session.request")
-    def test_sync_history_files_removes_local_extra_when_online(self, req):
-        # 云端清单不含历史日 → 本地多余历史文件被删除（云端为准）
+        def empty_sha(op, payload=None):
+            if op == "records_list":
+                return {"files": [{"date": _YESTERDAY, "sha256": ""}]}
+            raise SyncError("read failed")
+
+        self.client._call = empty_sha
+        self.client.sync_history_files()
+        self.assertTrue(path.exists())
+
+    def test_sync_history_files_removes_local_extra_when_online(self):
         path = self._write_local(_YESTERDAY, "# old 本地多余\n内容")
-        req.return_value = _Resp(200, {"files": [{"date": _TODAY, "sha256": "faker"}]})
+        self.client._call = lambda op, payload=None: {"files": [{"date": _TODAY, "sha256": "x"}]}
         self.client.sync_history_files()
         self.assertFalse(path.exists())
 
-    @patch("client.sync.requests.Session.request")
-    def test_sync_history_files_keeps_local_when_cloud_sha_empty(self, req):
-        # 云端列出该日期但 sha256 为空（服务端文件不可读）→ 不得删本地副本
-        content = "# old\n内容"
-        path = self._write_local(_YESTERDAY, content)
-
-        def respond(method, url, **kwargs):
-            if url.endswith("/api/records"):
-                return _Resp(200, {"files": [{"date": _YESTERDAY, "sha256": ""}]})
-            return _Resp(500, {"error": "read failed"})
-
-        req.side_effect = respond
-        self.client.sync_history_files()
-        self.assertTrue(path.exists(), "清单列出但哈希未知时不得删除本地副本")
-        self.assertEqual(content, path.read_text(encoding="utf-8"))
-
 
 class ReportSyncCleanupTests(SyncClientEdgeBase):
-    @patch("client.sync.requests.Session.request")
-    def test_sync_reports_removes_stale_local_report(self, req):
+    def test_sync_reports_removes_stale_local_report(self):
         base = self.config["client"]["analysis_dir"]
         stale = base / "Monthly" / "2026-07.md"
         stale.parent.mkdir(parents=True, exist_ok=True)
         stale.write_text("# 旧报告", encoding="utf-8")
-        req.return_value = _Resp(
-            200, {"files": [{"rel": "Weekly/2026-07-06_to_2026-07-12.md",
-                             "sha256": "faker"}]}
+        self.client._call = lambda op, payload=None: (
+            {"files": [{"rel": "Weekly/2026-07-06_to_2026-07-12.md", "sha256": "x"}]}
+            if op == "reports_list"
+            else {"content": "# 新周报"}
         )
         self.client.sync_reports()
-        self.assertFalse(stale.exists(), "云端已不存在的本地报告应被清理")
+        self.assertFalse(stale.exists())
 
 
 if __name__ == "__main__":

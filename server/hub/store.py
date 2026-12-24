@@ -1,14 +1,12 @@
 """服务端权威存储：**「今天」的 ``Records/<今天>.md`` 文件即唯一事实源**。
 
-- 「今天」的条目/墓碑以 ``Records/<今天>.md`` 整文件为准。服务端不另存一份权威
-  副本：所有写操作（新增 / 删除）都在跨进程 ``.journal.lock`` + 内存锁下
-  「读文件 → 按 entry_id 合并 → 原子写回」，因此进程重启、``state.json`` 丢失都
-  不会丢文件里的内容。
+- 「今天」的条目/墓碑以 ``Records/<今天>.md`` 整文件为准。服务端不另存任何状态副本
+  （不再需要 ``state.json``）：所有写操作（新增 / 删除）都在跨进程 ``.journal.lock`` +
+  内存锁下「读文件 → 按 entry_id 合并 → 原子写回」，多进程（如多个 SSH stdio 会话
+  与 AI 后台进程）天然共享同一事实源。
 - ``Records/trash.md``：单文件垃圾桶（全部已删正文），同样以文件为准。
-- ``state.json``：**只保留鉴权设备令牌**，可随时删除；日记内容全部可由 ``Records/``
-  重建（鉴权除外）。
-- 变更令牌：``sha256(今天文件内容)``；只用于长轮询唤醒，不筛选数据（pull 始终返回
-  今天全量，客户端按 entry_id 幂等合并）。
+- 变更令牌：``sha256(今天文件内容)``；用于检测变化，不筛选数据（pull 始终返回今天全量，
+  客户端按 entry_id 幂等合并）。
 - 同一 entry_id 已存在（协议只有新增/删除，正常只可能是重试或毫秒碰撞）时，**以
   文件现有内容为准**：来的那条视为已处理（客户端可清 outbox），不替换、不复活，
   并记一条 ``entry_id_conflict`` 日志。客户端对账时以云端块替换本地块，使两端收敛。
@@ -17,15 +15,13 @@
 import contextlib
 import datetime
 import hashlib
-import json
 import logging
 import re
 import threading
 from pathlib import Path
 
+from . import render
 from .atomic_write import atomic_write
-
-from . import auth, render
 
 
 logger = logging.getLogger(__name__)
@@ -41,7 +37,7 @@ def today_utc8() -> str:
 
 
 def _as_int(value: object, default: int = 0) -> int:
-    """把值安全转为 int；遇到 None / 非数值（畸形客户端数据）时用 default，避免 500。"""
+    """把值安全转为 int；遇到 None / 非数值（畸形客户端数据）时用 default，避免崩溃。"""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -71,46 +67,13 @@ def derive_date(ts: int) -> str:
 
 
 class Store:
-    def __init__(
-        self,
-        state_path: Path,
-        records_dir: Path | None = None,
-    ):
-        self.path = Path(state_path)
-        # 「今天」文件即权威：必须有一个 Records 目录承载它。未显式传入时默认
-        # state.json 同级的 Records/，避免出现“无落盘目录”这种无处存内容的状态。
-        self.records_dir = (
-            Path(records_dir) if records_dir is not None else self.path.parent / "Records"
-        )
+    def __init__(self, records_dir: Path):
+        self.records_dir = Path(records_dir)
         self._lock = threading.RLock()
         self._changed = threading.Condition(self._lock)
-        # state.json 只保留鉴权；条目/墓碑/垃圾桶都是今天文件的解析缓存（可重建）。
-        self.data = self._load()
+        # 条目/墓碑仅为今天文件的内存解析视图（无持久化副本，权威在 Records/<今天>.md）。
+        self.data: dict[str, dict] = {"entries": {}, "tombstones": {}}
         self._refresh_cache()
-
-    # ---------- 加载与保存（只持久化鉴权） ----------
-
-    def _load(self) -> dict:
-        if not self.path.exists():
-            default = {"devices": {}}
-            self._write(default)
-            return default
-        try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            # 读取失败只影响鉴权；日记内容在 Records/，不因此丢失。记警告便于观测。
-            logger.warning("state.json 读取失败，已回退到空状态: %s", self.path)
-            value = {}
-        if not isinstance(value, dict):
-            value = {}
-        devices = value.get("devices")
-        return {"devices": devices if isinstance(devices, dict) else {}}
-
-    def _write(self, data: dict) -> None:
-        atomic_write(self.path, json.dumps(data, ensure_ascii=False, indent=2))
-
-    def _save(self) -> None:
-        self._write({"devices": self.data["devices"]})
 
     # ---------- 今天文件读写 ----------
 
@@ -125,7 +88,7 @@ class Store:
 
     @contextlib.contextmanager
     def _journal_locked(self):
-        """跨进程互斥（与 AI 写 <summary>、客户端本地写共用同一把锁约定）。"""
+        """跨进程互斥（与 AI 写 <summary>、多个 SSH stdio 会话共用同一把锁约定）。"""
         from ..ai.file_lock import FileLock
 
         self.records_dir.mkdir(parents=True, exist_ok=True)
@@ -148,7 +111,7 @@ class Store:
         atomic_write(path, header + "".join(block[2] for block in ordered))
 
     def _refresh_cache(self) -> None:
-        """从今天文件重建内存缓存（state.json 只存鉴权）。"""
+        """从今天文件重建内存视图。"""
         today = today_utc8()
         _header, entries, tombstones = render.parse_day(self._read_today(), today)
         with self._lock:
@@ -180,55 +143,6 @@ class Store:
         existing.sort(key=lambda item: (item[0], item[1]))
         self.records_dir.mkdir(parents=True, exist_ok=True)
         atomic_write(path, "".join(text + "\n" for _key, _block_id, text in existing))
-
-    # ---------- 设备与令牌（唯一持久化内容） ----------
-
-    def register_device(self, name: str, token: str) -> str:
-        """签发链接凭证（单一凭证模型）。
-
-        服务端只存在唯一一个 token：签发新 token 会直接覆盖并删除旧 token，
-        旧凭证立即失效。返回设备标签（仅用于展示/管理）。
-        """
-        with self._lock:
-            device_id = auth.slugify(name) or "device"
-            self.data["devices"] = {
-                device_id: {
-                    "created_at": int(datetime.datetime.now().timestamp()),
-                    "token_hash": auth.hash_token(token),
-                    "active": True,
-                }
-            }
-            self._save()
-            return device_id
-
-    def verify_device(self, device_id: str, token: str) -> bool:
-        """校验链接凭证。凭证不绑定具体设备，token 匹配任一活动凭证即放行。"""
-        with self._lock:
-            for record in self.data["devices"].values():
-                if record.get("active") is not True:
-                    continue
-                if auth.verify_token(token, record["token_hash"]):
-                    return True
-            return False
-
-    def device_ids(self) -> list[str]:
-        with self._lock:
-            return sorted(
-                device_id
-                for device_id, record in self.data["devices"].items()
-                if record.get("active") is True
-            )
-
-    def active_credential(self) -> dict | None:
-        """返回当前唯一有效链接凭证的信息（device_id + created_at），无则 None。"""
-        with self._lock:
-            for device_id, record in self.data["devices"].items():
-                if record.get("active") is True:
-                    return {
-                        "device_id": device_id,
-                        "created_at": int(record.get("created_at") or 0),
-                    }
-            return None
 
     # ---------- 条目 ----------
 
@@ -456,12 +370,7 @@ class Store:
         return self.today_state()
 
     def wait_for_change(self, after_token: str, timeout: float = 25.0) -> dict:
-        """长轮询：令牌与请求值不一致（有新写入，或客户端令牌超前）即返回今天全量；
-        完全一致则挂起至超时并返回空增量（仅带令牌）。
-
-        用 ``!=`` 而非比较大小：客户端令牌超前（如今天文件被替换/重置）时也立即返回
-        全量让它重新对齐，而不是白等满一个超时。
-        """
+        """等待今天文件变化（用于进程内测试或同步等待）；变化即返回今天全量，超时返回空增量。"""
         with self._changed:
             if self._token_locked() != after_token:
                 return self.today_state()
@@ -486,16 +395,8 @@ class Store:
 
     def snapshot(self) -> dict:
         state = self.today_state()
-        with self._lock:
-            return {
-                "token": state["token"],
-                "entries": {e["entry_id"]: e for e in state["entries"]},
-                "tombstones": {t["entry_id"]: t for t in state["tombstones"]},
-                "devices": {
-                    device_id: {
-                        "active": record.get("active"),
-                        "created_at": record.get("created_at"),
-                    }
-                    for device_id, record in self.data["devices"].items()
-                },
-            }
+        return {
+            "token": state["token"],
+            "entries": {e["entry_id"]: e for e in state["entries"]},
+            "tombstones": {t["entry_id"]: t for t in state["tombstones"]},
+        }
