@@ -275,7 +275,7 @@ class Store:
         tombstones.sort(key=lambda t: (_as_int(t.get("entry_ts")), t["entry_id"]))
         return {"token": token, "entries": entries, "tombstones": tombstones}
 
-    def pull(self, after_token: str = "") -> dict:
+    def pull(self) -> dict:
         """返回「今天」的全量条目与墓碑（客户端按 entry_id 幂等合并）。"""
         return self.today_state()
 

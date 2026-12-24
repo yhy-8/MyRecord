@@ -11,8 +11,10 @@
 python -m client
 ```
 
-> 打包成 Windows 单文件 exe 见 [.github/workflows/build.yml](../.github/workflows/build.yml)；
-> 打包版从 exe 同级目录读取 `config.yaml`、`state.json`、`outbox.json`、`Records/` 与 `AnalysisReports/`。
+> **全平台通用单文件客户端**见 [.github/workflows/build.yml](../.github/workflows/build.yml)
+> （产物 `MyRecord-client`，含 `MyRecord.pyz` + `config.yaml`）：
+> Windows / Linux / macOS / Android Termux 共用同一个 `MyRecord.pyz`（纯 Python，内置 `pyyaml` 与 `rich`，无需拷贝源码、无需 `pip install`），直接 `python MyRecord.pyz` 或 `./MyRecord.pyz` 运行；
+> `config.yaml`、`state.json`、`outbox.json`、`../Records`、`../AnalysisReports` 均以 `MyRecord.pyz` 同级目录为基准。
 
 ## 同步模型（纯 SSH stdio 管道）
 

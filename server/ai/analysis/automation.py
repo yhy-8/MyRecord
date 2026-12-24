@@ -150,6 +150,8 @@ def _purge_empty_placeholder_days() -> None:
     if not directory.is_dir():
         return
     for path in directory.glob("*.md"):
+        if path.stem == "trash":
+            continue
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
@@ -473,7 +475,10 @@ def _process_due(
         )
         _save_automation_state(state)
         logger.info("automation_task_start task=%s", task)
-        message, success = _run_generation(task, target)
+        try:
+            message, success = _run_generation(task, target)
+        except Exception as error:
+            message, success = f"任务执行异常: {error}", False
         if success:
             _mark_ok(record, tkey)
             logger.info("automation_task_completed task=%s", task)

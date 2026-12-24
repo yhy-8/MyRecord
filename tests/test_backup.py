@@ -93,6 +93,35 @@ class BackupSchedulerTests(unittest.TestCase):
         self.assertNotIn("last_backup_at", state)
         self.assertEqual("boom", state["last_error"])
 
+    def test_backup_script_handles_single_quoted_data_dir_on_posix(self):
+        import shutil
+        import subprocess
+        import sys
+
+        if sys.platform == "win32" or shutil.which("bash") is None:
+            self.skipTest("仅在带 bash 的 POSIX 环境验证 backup.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            deploy = srv / "deploy"
+            deploy.mkdir(parents=True)
+            shutil.copy2(backup._backup_script(), deploy / "backup.sh")
+            (srv / "config.yaml").write_text(
+                "server:\n  data_dir: './custom_data'  # inline comment\n",
+                encoding="utf-8",
+            )
+            data = srv / "custom_data" / "Records"
+            data.mkdir(parents=True)
+            (data / "2026-07-14.md").write_text("# 2026-07-14\n", encoding="utf-8")
+            out_dir = Path(tmp) / "out"
+            res = subprocess.run(
+                ["bash", str(deploy / "backup.sh"), str(out_dir), "2"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res.returncode, res.stderr)
+            archives = list(out_dir.glob("MyRecord-data-*.tar.gz"))
+            self.assertEqual(1, len(archives))
+
 
 if __name__ == "__main__":
     unittest.main()

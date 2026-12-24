@@ -1,7 +1,7 @@
 """客户端配置：SSH 连接（config/direct 两种模式）、本地数据目录与设备名。"""
 
 import re
-import sys
+import zipimport
 from pathlib import Path
 
 import yaml
@@ -37,11 +37,12 @@ _DEFAULTS = {
 def config_path() -> Path:
     """返回客户端 config.yaml 路径。
 
-    PyInstaller 单文件 exe 运行时，__file__ 指向临时解压目录 _MEIPASS，退出即被删除；
-    因此打包后优先读 exe 同级目录的 config.yaml，保证配置可改、数据目录持久。
+    - 单文件 zipapp（MyRecord.pyz）：读 .pyz 同级目录的 config.yaml；
+    - 源码运行：读 client/config.yaml。
     """
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "config.yaml"
+    loader = globals().get("__loader__")
+    if isinstance(loader, zipimport.zipimporter):
+        return Path(loader.archive).resolve().parent / "config.yaml"
     return Path(__file__).resolve().parent / "config.yaml"
 
 
@@ -105,29 +106,56 @@ def load() -> dict:
 
 
 _CLIENT_SECTION = re.compile(r"(?m)^client:[ \t]*(?:#.*)?$")
+_NEXT_TOP_SECTION = re.compile(r"(?m)^[^\s#][^:]*:")
+
+
+def _detect_child_indent(section_body: str) -> str:
+    """探测 `client:` 段下直接子键的缩进宽度（兼容 2 空格 / 4 空格等任意缩进）。"""
+    indents: list[str] = []
+    for raw_line in section_body.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" "))]
+        if leading and ":" in stripped:
+            indents.append(leading)
+    if not indents:
+        return "  "
+    return min(indents, key=len)
 
 
 def _set_client_scalar(key: str, value: str) -> None:
-    """把 config.yaml 的 ``client.<key>`` 设为 ``value``（尽量保留原有注释）。
+    """把 config.yaml 的 ``client.<key>`` 设为 ``value``（尽量保留原有注释与缩进）。
 
-    文件不存在时按当前生效配置新建一个最小 config.yaml。无该行时插到 ``client:``
-    段首，避免追加到文件末尾落到别的顶层段下。
+    仅在 ``client:`` 顶层段范围内匹配与插入，兼容 2 空格 / 4 空格缩进；写盘前用
+    ``yaml.safe_load`` 自检，防止破坏原有配置。
     """
     path = config_path()
     quoted = f'"{value}"'
     if path.exists():
         text = path.read_text(encoding="utf-8")
-        line = re.compile(rf"(?m)^(  {re.escape(key)}:\s*)(.*?)(\s*#.*)?$")
-        new_text, count = line.subn(
-            lambda match: f"{match.group(1)}{quoted}{match.group(3) or ''}", text, count=1
-        )
-        if count == 0:
-            section = _CLIENT_SECTION.search(text)
-            if section:
-                at = section.end()
-                new_text = text[:at] + f"\n  {key}: {quoted}" + text[at:]
-            else:
-                new_text = text.rstrip("\n") + f"\nclient:\n  {key}: {quoted}\n"
+        section = _CLIENT_SECTION.search(text)
+        if section:
+            next_section = _NEXT_TOP_SECTION.search(text, section.end())
+            end = next_section.start() if next_section else len(text)
+            body = text[section.end() : end]
+            indent = _detect_child_indent(body)
+            line = re.compile(
+                rf"(?m)^({re.escape(indent)}{re.escape(key)}:\s*)(.*?)(\s*#.*)?$"
+            )
+            new_body, count = line.subn(
+                lambda match: f"{match.group(1)}{quoted}{match.group(3) or ''}",
+                body,
+                count=1,
+            )
+            if count == 0:
+                new_body = f"\n{indent}{key}: {quoted}" + body
+            new_text = text[: section.end()] + new_body + text[end:]
+        else:
+            new_text = text.rstrip("\n") + f"\nclient:\n  {key}: {quoted}\n"
+        parsed = yaml.safe_load(new_text)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("client"), dict):
+            raise RuntimeError("更新 config.yaml 失败：生成的 YAML 结构无效")
         atomic_write(path, new_text)
         return
     atomic_write(path, f"client:\n  {key}: {quoted}\n")

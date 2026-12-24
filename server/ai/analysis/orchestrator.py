@@ -123,14 +123,15 @@ def _normalize_daily_summary(value: object) -> tuple[str, list[str]]:
 
 
 def summarize_diary(date: str, model_config: settings.ModelDict) -> tuple[str, bool]:
-    """Generate and safely store one non-thinking daily summary."""
-    file_path = settings.DIARY_DIR / f"{date}.md"
-    if not file_path.exists():
-        return f"找不到 {date} 的记录。", False
-    original_content = file_path.read_text(encoding="utf-8")
-    original_hash = hashlib.sha256(original_content.encode("utf-8")).hexdigest()
-    content = _log_without_summary(_strip_record_markers(original_content))
-    prompt = f"""[程序日记总结任务]
+    """Generate and safely store one daily summary using the configured thinking mode."""
+    try:
+        file_path = settings.DIARY_DIR / f"{date}.md"
+        if not file_path.exists():
+            return f"找不到 {date} 的记录。", False
+        original_content = file_path.read_text(encoding="utf-8")
+        original_hash = hashlib.sha256(original_content.encode("utf-8")).hexdigest()
+        content = _log_without_summary(_strip_record_markers(original_content))
+        prompt = f"""[程序日记总结任务]
 请总结 {date} 的日记。只输出要写入 <summary> 的 Markdown 正文，不要输出标题、标签、代码围栏或完成提示。
 
 要求：
@@ -142,47 +143,54 @@ def summarize_diary(date: str, model_config: settings.ModelDict) -> tuple[str, b
 
 【{date} 原始日记】
 {content}"""
-    maximum_attempts = _DAILY_SUMMARY_FORMAT_RETRIES + 1
-    current_prompt = prompt
-    summary = ""
-    for attempt in range(1, maximum_attempts + 1):
-        response = call_ai(
-            current_prompt,
-            model_config,
-            max_tokens=16384,
-        )
-        raw_summary, success = response
-        if not success:
-            return raw_summary, False
-        summary, errors = _normalize_daily_summary(raw_summary)
-        if not errors:
-            break
-        problem = "；".join(errors)
-        logger.warning(
-            "daily_summary_validation_failed date=%s attempt=%s problems=%s",
-            date,
-            attempt,
-            problem,
-        )
-        if attempt == maximum_attempts:
-            return (
-                f"日记总结连续 {maximum_attempts} 次未通过校验: {problem}",
-                False,
+        maximum_attempts = _DAILY_SUMMARY_FORMAT_RETRIES + 1
+        current_prompt = prompt
+        summary = ""
+        for attempt in range(1, maximum_attempts + 1):
+            response = call_ai(
+                current_prompt,
+                model_config,
+                max_tokens=16384,
             )
-        current_prompt = (
-            prompt
-            + "\n\n【中控格式修正】\n"
-            + f"上一响应未通过格式校验：{problem}。"
-            + "请重新执行原任务，只输出连续的 Markdown 正文。"
+            raw_summary, success = response
+            if not success:
+                return raw_summary, False
+            summary, errors = _normalize_daily_summary(raw_summary)
+            if not errors:
+                break
+            problem = "；".join(errors)
+            logger.warning(
+                "daily_summary_validation_failed date=%s attempt=%s problems=%s",
+                date,
+                attempt,
+                problem,
+            )
+            if attempt == maximum_attempts:
+                return (
+                    f"日记总结连续 {maximum_attempts} 次未通过校验: {problem}",
+                    False,
+                )
+            current_prompt = (
+                prompt
+                + "\n\n【中控格式修正】\n"
+                + f"上一响应未通过格式校验：{problem}。"
+                + "请重新执行原任务，只输出连续的 Markdown 正文。"
+            )
+        result = journal.update_summary_for_date(
+            date,
+            summary,
+            expected_content_hash=original_hash,
         )
-    result = journal.update_summary_for_date(
-        date,
-        summary,
-        expected_content_hash=original_hash,
-    )
-    if not result.endswith("总结已写入文档顶部。"):
-        return result, False
-    return summary, True
+        if not result.endswith("总结已写入文档顶部。"):
+            return result, False
+        return summary, True
+    except Exception as error:
+        logger.error(
+            "daily_summary_failed date=%s error_type=%s",
+            date,
+            error.__class__.__name__,
+        )
+        return f"日记总结异常: {error}", False
 
 
 def _call_report_agent(

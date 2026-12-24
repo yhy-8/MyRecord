@@ -93,6 +93,19 @@ class SummaryValidationTests(OrchestratorBase):
         self.assertFalse(ok)
         self.assertIn("找不到", msg)
 
+    def test_summarize_catches_unexpected_lock_error(self):
+        self._diary("2026-07-14", ["**09:00:** 内容"])
+        with patch.object(
+            orchestrator, "call_ai", return_value=AIResponse("- 要点", True)
+        ), patch.object(
+            orchestrator.journal,
+            "update_summary_for_date",
+            side_effect=RuntimeError("日记文件锁获取失败"),
+        ):
+            msg, ok = orchestrator.summarize_diary("2026-07-14", self.model)
+        self.assertFalse(ok)
+        self.assertIn("日记文件锁获取失败", msg)
+
 
 class ReportParseEdgeTests(OrchestratorBase):
     def test_json_top_level_not_object_raises(self):

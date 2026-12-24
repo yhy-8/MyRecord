@@ -81,14 +81,14 @@ def append_record(entry: dict) -> None:
             entry.get("entry_id"),
         )
         return
-    # 与 apply_delta 共用同一把全局写锁：长轮询线程（apply_delta）与主输入线程
-    # （append_record）可能并发写同一天文件，若各用不同锁文件会导致同一 entry_id
-    # 被重复追加（本地 Records 出现重复块）。统一用 Records/.journal.lock 串行化。
+    # 与 apply_delta 共用同一把全局写锁，并统一采用 atomic_write，避免 Windows 上
+    # 并发打开与 os.replace 冲突或中途写半截。
     with file_lock(records_dir() / ".journal.lock"):
-        ensure_day_file(date)
         path = day_path(date)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(entry_block(entry) + "\n")
+        existing = (
+            path.read_text(encoding="utf-8") if path.exists() else day_header(date)
+        )
+        atomic_write(path, existing + entry_block(entry) + "\n")
 
 
 def day_entry_ids(content: str) -> set[str]:

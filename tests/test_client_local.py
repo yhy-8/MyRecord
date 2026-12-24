@@ -1,6 +1,5 @@
 """客户端本地助手测试：SSH 双模式配置、设备身份、毫秒时间戳 id、打包路径与入口。"""
 
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,24 +98,77 @@ class ClientConfigTests(unittest.TestCase):
             self.assertEqual("mybox", loaded["client"]["ssh"]["config"]["host"])
             self.assertIn("# comment", cfg_file.read_text(encoding="utf-8"))
 
-
-class ClientFrozenPathTests(unittest.TestCase):
-    @staticmethod
-    def _frozen():
-        return patch.object(sys, "frozen", True, create=True)
-
-    def test_config_path_frozen_points_next_to_executable(self):
-        with self._frozen():
-            self.assertEqual(
-                Path(sys.executable).resolve().parent / "config.yaml",
-                client_config.config_path(),
+    def test_set_device_name_handles_four_space_indent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.yaml"
+            cfg_file.write_text(
+                "client:\n"
+                "    ssh:\n"
+                "        mode: config\n"
+                "        remote_dir: /srv/server\n"
+                "        config:\n"
+                "            host: mybox\n"
+                '    device_name: ""\n',
+                encoding="utf-8",
             )
+            with patch.object(client_config, "config_path", return_value=cfg_file):
+                client_config.set_device_name("Box4")
+                loaded = client_config.load()
+            self.assertEqual("Box4", loaded["client"]["device_name"])
+            self.assertEqual("mybox", loaded["client"]["ssh"]["config"]["host"])
 
-    def test_sync_state_and_outbox_frozen_points_to_config_dir(self):
-        with self._frozen():
-            expected_dir = Path(sys.executable).resolve().parent
-            self.assertEqual(expected_dir / "state.json", client_sync._state_path())
-            self.assertEqual(expected_dir / "outbox.json", client_sync._outbox_path())
+    def test_file_lock_serializes_threads_even_without_fcntl(self):
+        """模拟 Windows（fcntl=None）：同进程多线程仍受进程内锁保护，不会并发交错。"""
+        import threading
+        import time
+        from client import file_lock as client_file_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".journal.lock"
+            events: list[str] = []
+            entered = threading.Event()
+
+            def worker_a():
+                with client_file_lock.file_lock(lock_path):
+                    events.append("a_enter")
+                    entered.set()
+                    time.sleep(0.08)
+                    events.append("a_exit")
+
+            def worker_b():
+                entered.wait(timeout=2.0)
+                with client_file_lock.file_lock(lock_path):
+                    events.append("b_enter")
+                    events.append("b_exit")
+
+            with patch.object(client_file_lock, "fcntl", None):
+                ta = threading.Thread(target=worker_a)
+                tb = threading.Thread(target=worker_b)
+                ta.start()
+                tb.start()
+                ta.join(timeout=3.0)
+                tb.join(timeout=3.0)
+
+            self.assertEqual(["a_enter", "a_exit", "b_enter", "b_exit"], events)
+
+
+class ClientZipappPathTests(unittest.TestCase):
+    """单文件 zipapp（MyRecord.pyz）运行时，配置与状态文件指向 .pyz 同级目录。"""
+
+    def test_zipapp_paths_point_next_to_pyz_archive(self):
+        import zipimport
+
+        class _FakeZipImporter(zipimport.zipimporter):
+            def __init__(self, archive: str):
+                self.archive = archive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pyz = Path(tmp) / "MyRecord.pyz"
+            fake_loader = _FakeZipImporter(str(pyz))
+            with patch.dict(client_config.__dict__, {"__loader__": fake_loader}):
+                self.assertEqual(pyz.resolve().parent / "config.yaml", client_config.config_path())
+                self.assertEqual(pyz.resolve().parent / "state.json", client_sync._state_path())
+                self.assertEqual(pyz.resolve().parent / "outbox.json", client_sync._outbox_path())
 
 
 class ClientMainTests(unittest.TestCase):

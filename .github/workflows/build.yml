@@ -1,52 +1,57 @@
-name: Build Executable
+name: Build Client
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  build-client-windows:
-    runs-on: windows-latest
+  build-client:
+    runs-on: ubuntu-22.04
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Debug - list files
-        run: dir
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Configure UTF-8 console
-        run: chcp 65001
-
-      - name: Install dependencies
+      - name: Install test dependencies
         run: |
           pip install -r client/requirements.txt
           pip install -r server/requirements.txt
-          pip install pyinstaller
 
       - name: Run tests
         timeout-minutes: 5
         run: python -m unittest discover -s tests -v
 
-      # 两端架构：client/ 是唯一打包目标（服务端走 systemd，不打 exe）。
-      # 入口取 client/__main__.py（等价 `python -m client`）。把配置模板放到 exe 同级目录：
-      # 打包版从 sys.executable 旁读取 config.yaml/状态/data，不读临时 _MEIPASS。
-      # 客户端通过本机 `ssh` 与服务端 `stdio` 同步，无需自签证书或 credentials.json。
-      - name: Build client executable
+      # 全平台通用单文件客户端（Windows / Linux / macOS / Android Termux 共用同一个 MyRecord.pyz）：
+      # 客户端仅依赖纯 Python 包（pyyaml 纯 Python 版 + rich），打成 PEP 441 zipapp；
+      # 无需在目标机器拷贝源码或 pip install，直接 `python MyRecord.pyz` 或 `./MyRecord.pyz` 运行，
+      # 配置/状态/数据均以 MyRecord.pyz 同级目录为基准。
+      - name: Build universal MyRecord.pyz
         run: |
-          pyinstaller --onefile --clean --name MyRecord --paths . `
-            --hidden-import=yaml --exclude-module termios --exclude-module tty `
-            client/__main__.py
-          Copy-Item client\config.example.yaml dist\config.yaml
-          dir dist\
+          mkdir -p build_pyz dist
+          pip install --no-compile --target build_pyz -r client/requirements.txt
+          find build_pyz -type f \( -name '*.so' -o -name '*.pyd' -o -name '*.dylib' \) -delete
+          find build_pyz -type d \( -name '*.dist-info' -o -name '__pycache__' \) -exec rm -rf {} +
+          cp -r client build_pyz/client
+          find build_pyz/client -type d -name '__pycache__' -exec rm -rf {} +
+          rm -f build_pyz/client/config.yaml build_pyz/client/state.json build_pyz/client/outbox.json
+          python -m zipapp build_pyz \
+            -m "client.__main__:main" \
+            -p "/usr/bin/env python3" \
+            -c \
+            -o dist/MyRecord.pyz
+          chmod +x dist/MyRecord.pyz
+          cp client/config.example.yaml dist/config.yaml
+          # 隔离冒烟验证：不依赖源码目录与外部 site-packages
+          python -I dist/MyRecord.pyz </dev/null
+          ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MyRecord-windows-client
+          name: MyRecord-client
           path: dist/

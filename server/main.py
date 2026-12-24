@@ -201,7 +201,43 @@ def _package_name() -> str:
     return _package_dir().name
 
 
-def _render_systemd(interpreter: str, project_root: Path) -> str:
+def _resolve_deploy_user(explicit_user: str = "") -> str:
+    """推导 systemd 服务的运行用户：优先 --user，其次 sudo 调用者 SUDO_USER，否则 root。
+
+    使 systemd 后台调度进程与 SSH 登录用户保持一致，避免 root 写入的锁文件/日记/日志
+    导致普通 SSH 用户同步时遇到 PermissionError。
+    """
+    explicit = str(explicit_user or "").strip()
+    if explicit:
+        return explicit
+    sudo_user = str(os.environ.get("SUDO_USER") or "").strip()
+    return sudo_user or "root"
+
+
+def _chown_tree(path: Path, user: str) -> None:
+    """把目录及内部文件归属调整为目标服务用户（仅在非 root 且 POSIX 下执行）。"""
+    if user == "root" or not path.exists():
+        return
+    try:
+        import pwd
+
+        entry = pwd.getpwnam(user)
+    except (ImportError, KeyError):
+        return
+    uid, gid = entry.pw_uid, entry.pw_gid
+    for root, dirs, files in os.walk(path):
+        try:
+            os.chown(root, uid, gid)
+        except OSError:
+            pass
+        for name in (*dirs, *files):
+            try:
+                os.chown(Path(root) / name, uid, gid)
+            except OSError:
+                pass
+
+
+def _render_systemd(interpreter: str, project_root: Path, *, user: str = "root") -> str:
     """渲染 systemd 单元：仅运行后台 AI 调度与每周自动备份（无网络端口监听）。"""
     return (
         "[Unit]\n"
@@ -215,7 +251,7 @@ def _render_systemd(interpreter: str, project_root: Path) -> str:
         f"WorkingDirectory={project_root.as_posix()}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
-        "User=root\n"
+        f"User={user}\n"
     )
 
 
@@ -237,15 +273,24 @@ def _api_config_status(raw: dict) -> str:
 def _command_deploy(args: argparse.Namespace) -> int:
     """一键安装并启动 systemd 后台调度服务（需 root，仅 Linux）。
 
-    服务端不暴露任何网络端口、不做任何 SSH 配置；客户端通过 SSH 直接拉起本目录下的
-    `stdio` 子命令同步数据。systemd 仅负责后台 AI 自动任务调度与每周数据备份。
+    服务端只挂这 1 个后台服务，不暴露任何网络端口、不做任何 SSH 配置；客户端通过 SSH
+    直接拉起本目录下的 `stdio` 子命令同步数据。
     """
-    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+    pkg = _package_name()
+    if not pkg.isidentifier():
         print(
-            f"[!] 需要 root 权限：请用 sudo 运行，例如：sudo python -m {_package_name()}.main deploy",
+            f"[!] 服务目录名 `{pkg}` 不是合法的 Python 包名（例如不能含连字符 `-` 或空格）。\n"
+            "    请改用字母/数字/下划线命名（如 myrecord_server）后再执行 deploy。",
             file=sys.stderr,
         )
         return 2
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        print(
+            f"[!] 需要 root 权限：请用 sudo 运行，例如：sudo python -m {pkg}.main deploy",
+            file=sys.stderr,
+        )
+        return 2
+    service_user = _resolve_deploy_user(getattr(args, "user", ""))
     venv_dir = _venv_dir()
     venv_py = _venv_python()
     if not _running_in_venv(venv_dir):
@@ -255,10 +300,10 @@ def _command_deploy(args: argparse.Namespace) -> int:
             subprocess.run([sys.executable, "-m", "venv", venv_dir.as_posix()], check=True)
             os.environ["_MYRECORD_DEPLOY_VENV_CREATED"] = "1"
         print(f"依赖将装进 {venv_dir}（不污染默认 Python）；改用 {venv_py} 重新执行 deploy ...")
-        return subprocess.run(
-            [venv_py.as_posix(), "-m", f"{_package_name()}.main", "deploy"],
-            check=False,
-        ).returncode
+        reexec = [venv_py.as_posix(), "-m", f"{pkg}.main", "deploy"]
+        if getattr(args, "user", ""):
+            reexec += ["--user", str(args.user)]
+        return subprocess.run(reexec, check=False).returncode
     venv_created = os.environ.get("_MYRECORD_DEPLOY_VENV_CREATED", "") == "1"
     if not venv_py.is_file():
         print(f"正在创建虚拟环境 {venv_dir} ...")
@@ -274,6 +319,11 @@ def _command_deploy(args: argparse.Namespace) -> int:
         print("[!] 未找到服务端 config.yaml：服务将以默认配置运行（无 AI 能力）。")
         print("    请复制 config.example.yaml 为 config.yaml，并填入 model.api_key。")
     cfg = config.load()
+    data_dir = Path(cfg["server"]["data_dir"])
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if service_user != "root":
+        _chown_tree(venv_dir, service_user)
+        _chown_tree(data_dir, service_user)
     service_dir = _package_dir()
     project_root = service_dir.parent
     server_dest = _SYSTEMD_UNIT_PATH
@@ -283,7 +333,8 @@ def _command_deploy(args: argparse.Namespace) -> int:
         print("检测到已部署的同名服务：先关停旧服务，再覆盖新单元并重新启动。")
         subprocess.run(["systemctl", "stop", "myrecord-server"], check=False)
     server_dest.write_text(
-        _render_systemd(str(venv_py), project_root), encoding="utf-8"
+        _render_systemd(str(venv_py), project_root, user=service_user),
+        encoding="utf-8",
     )
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "start", "myrecord-server"], check=True)
@@ -293,10 +344,11 @@ def _command_deploy(args: argparse.Namespace) -> int:
     print(f"  （服务端用 {venv_py} 运行，已切到虚拟环境）")
     print(f"· 服务目录 ：{service_dir.as_posix()}")
     print("  （客户端 client/config.yaml 的 ssh.remote_dir 请填写此路径）")
+    print(f"· 运行用户 ：{service_user}（请使用同一用户通过 SSH 连接同步）")
     print(f"· API 配置 ：{api_status}")
     print(
         f"· 服务部署 ：已{'覆盖并重新启动' if redeployed else '写入并启动'} "
-        "myrecord-server（仅后台 AI 与备份，无端口监听，不启用开机自启动）"
+        "myrecord-server（全机仅此 1 个后台服务，无端口监听，不启用开机自启动）"
     )
     print("· 数据备份 ：每周自动备份已内置（距上次满 7 天即作为子进程执行 backup.sh；")
     print("  备份到 backups/，保留最近 7 份；也可手动/定时直接运行 deploy/backup.sh）")
@@ -320,7 +372,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         required=True,
         help="周/月内任一天，按该日期所在自然周/月确定范围 (YYYY-MM-DD)",
     )
-    sub.add_parser("deploy", help="一键安装并启动 systemd 后台服务（需 root）")
+    dep = sub.add_parser("deploy", help="一键安装并启动 systemd 后台服务（需 root）")
+    dep.add_argument(
+        "--user",
+        default="",
+        help="指定 systemd 服务运行用户（默认沿用 SUDO_USER，无则 root；应与 SSH 登录用户一致）",
+    )
     return parser.parse_args(argv)
 
 

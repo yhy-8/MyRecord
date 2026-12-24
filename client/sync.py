@@ -41,6 +41,10 @@ class ConfigError(SyncError):
     """客户端 SSH 配置缺失或不合法。"""
 
 
+class _ConnectionBrokenError(SyncError):
+    """内部标记：已有 SSH 管道意外断开/EOF（区别于超时或协议错误）。"""
+
+
 def _state_path() -> Path:
     return config.config_path().parent / "state.json"
 
@@ -209,7 +213,8 @@ def build_ssh_command(ssh_cfg: dict) -> tuple[list[str], str, str]:
         if port is not None and port != 22:
             hint_parts += ["-p", str(port)]
         if identity_raw:
-            hint_parts += ["-i", identity_raw]
+            quoted_id = f'"{identity_raw}"' if any(c.isspace() for c in identity_raw) else identity_raw
+            hint_parts += ["-i", quoted_id]
         hint_parts.append(target)
         return argv, display, " ".join(hint_parts)
 
@@ -417,7 +422,9 @@ class SSHTransport:
             raise SyncError("服务端响应超时，SSH 连接已重置")
         if not raw_line:
             self._close_locked()
-            raise SyncError(_classify_ssh_error(self._stderr_text(), self._manual_hint))
+            raise _ConnectionBrokenError(
+                _classify_ssh_error(self._stderr_text(), self._manual_hint)
+            )
         try:
             resp = json.loads(raw_line)
         except ValueError as error:
@@ -448,8 +455,8 @@ class SSHTransport:
             proc = self._ensure_connected_locked()
             try:
                 return self._roundtrip_locked(proc, req_id, line, timeout)
-            except (BrokenPipeError, OSError, SyncError):
-                # 复用旧连接时若远端已静默断开，自动重建一次管道重试（全部操作按 id 幂等）。
+            except (BrokenPipeError, OSError, _ConnectionBrokenError):
+                # 仅对复用旧连接时的管道断连/EOF 自动重建重试一次；超时与协议错误直接返回。
                 if not was_connected:
                     self._close_locked()
                     raise
@@ -629,7 +636,8 @@ class SyncClient:
 
     @staticmethod
     def _has_outbox_items() -> bool:
-        return bool(_load_outbox() or _load_deletes())
+        with file_lock(_outbox_path()):
+            return bool(_load_outbox() or _load_deletes())
 
     def background_sync_loop(
         self, *, initial_synced: bool = False, interval: float = 5.0
@@ -690,7 +698,7 @@ class SyncClient:
                 }
         resp = self._call_raw(
             "push",
-            {"entries": pending, "deletes": pending_deletes, "token": _read_state()},
+            {"entries": pending, "deletes": pending_deletes},
         )
         ok = bool(resp.get("ok"))
         code = resp.get("code")

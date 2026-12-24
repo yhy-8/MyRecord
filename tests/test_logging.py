@@ -36,6 +36,13 @@ class LoggingTests(unittest.TestCase):
                         root_logger.removeHandler(handler)
                         handler.close()
 
+    def test_logger_roots_derive_from_package_name(self):
+        from server.ai import logging_config
+
+        expected_pkg = logging_config.__package__.split(".")[0]
+        self.assertIn("MyRecord", logging_config._LOGGER_ROOTS)
+        self.assertIn(expected_pkg, logging_config._LOGGER_ROOTS)
+
 
 if __name__ == "__main__":
     unittest.main()

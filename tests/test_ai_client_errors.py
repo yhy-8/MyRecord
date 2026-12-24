@@ -211,6 +211,15 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         call_ai("问题", {**self.model, "reasoning_effort": ""})
         self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
 
+    @patch("server.ai.ai_client.requests.post")
+    def test_timeout_scales_for_thinking_and_reports(self, post):
+        post.return_value = _Resp(self.ok_choices)
+        call_ai("总结", self.model, max_tokens=16384)
+        self.assertEqual((15, 300), post.call_args.kwargs["timeout"])
+
+        call_ai("周报", self.model, max_tokens=65536)
+        self.assertEqual((15, 600), post.call_args.kwargs["timeout"])
+
 
 class _Resp:
     def __init__(self, data):

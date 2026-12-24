@@ -71,14 +71,14 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(rejected, ["old-1"])
         self.assertEqual([], store.today_state()["entries"])
 
-    def test_pull_returns_full_today_regardless_of_token(self):
+    def test_pull_returns_full_today(self):
         store = Store(_tmp_records_dir())
         store.append_entries(
             "a", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "x"}]
         )
-        first = store.pull("")
+        first = store.pull()
         self.assertEqual(["a-1"], [e["entry_id"] for e in first["entries"]])
-        again = store.pull("any-token")
+        again = store.pull()
         self.assertEqual(["a-1"], [e["entry_id"] for e in again["entries"]])
 
     def test_append_entries_does_not_resurrect_tombstoned(self):

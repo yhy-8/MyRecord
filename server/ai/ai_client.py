@@ -114,6 +114,7 @@ def call_ai(
     structured_output: bool = False,
     thinking: bool | None = None,
     max_tokens: int | None = None,
+    timeout: tuple[float, float] | float | None = None,
 ) -> AIResponse:
     """Call one text/JSON model; tools and web search stay in the controller."""
     if not isinstance(model_config, dict):
@@ -184,13 +185,21 @@ def call_ai(
             },
         )
 
+    # 深度 thinking 模式下（尤其 65k 周/月报）非流式响应可能耗时数分钟，
+    # 需与连接超时分离，避免 60s 固定超时把正常推理强行打断。
+    if timeout is None:
+        read_timeout = 600 if (effective_max_tokens or 0) >= 32768 else 300
+        effective_timeout: tuple[float, float] | float = (15, read_timeout)
+    else:
+        effective_timeout = timeout
+
     try:
         http_attempts = 1
         response = requests.post(
             api_url,
             headers=headers,
             json=payload,
-            timeout=60,
+            timeout=effective_timeout,
         )
         response.raise_for_status()
         data = response.json()

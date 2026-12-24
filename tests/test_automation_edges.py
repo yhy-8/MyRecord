@@ -281,6 +281,23 @@ class StatusSnapshotRetryDueTests(AutomationEdgeBase):
     def test_no_manual_retry_function_exported(self):
         self.assertFalse(hasattr(automation, "retry_failed_automatic_tasks"))
 
+    def test_unexpected_exception_in_generation_marks_failed_and_continues(self):
+        """单任务抛未捕获异常时记录失败、不卡在 running，且不阻断同轮后续任务。"""
+        self._diary("2026-07-14")
+        self._diary("2026-07-08")
+
+        def flaky(task, target):
+            if task == "daily_summary":
+                raise RuntimeError("disk io boom")
+            return ("周报成功", True)
+
+        with patch.object(automation, "_run_generation", side_effect=flaky):
+            automation.run_due_automatic_tasks()
+        state = automation._load_automation_state()
+        self.assertEqual("failed", self._record(state, "daily_summary")["status"])
+        self.assertIn("disk io boom", self._record(state, "daily_summary")["error"])
+        self.assertEqual("ok", self._record(state, "weekly_report")["status"])
+
 
 if __name__ == "__main__":
     unittest.main()

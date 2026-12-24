@@ -214,6 +214,33 @@ class SSHTransportEdgeTests(unittest.TestCase):
         finally:
             transport.close()
 
+    def test_timeout_does_not_silently_retry_twice(self):
+        """响应超时不应触发自动重连重试（避免单次卡顿翻倍）。"""
+        starts = {"count": 0}
+        script = (
+            "import json, sys, time; "
+            "print(json.dumps({'event': 'ready', 'version': 1}), flush=True); "
+            "req1 = json.loads(sys.stdin.readline()); "
+            "print(json.dumps({'id': req1['id'], 'ok': True, 'data': {'ok': True}}), flush=True); "
+            "sys.stdin.readline(); "
+            "time.sleep(5)"
+        )
+
+        def provider():
+            starts["count"] += 1
+            return [sys.executable, "-u", "-c", script], "ssh x", "ssh x"
+
+        transport = SSHTransport(provider)
+        try:
+            self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
+            self.assertEqual(1, starts["count"])
+            with self.assertRaisesRegex(SyncError, "超时"):
+                transport.request("ping", timeout=0.15)
+            # 超时不重建重试：仍只拉起过 1 次子进程
+            self.assertEqual(1, starts["count"])
+        finally:
+            transport.close()
+
 
 class SyncClientEdgeBase(unittest.TestCase):
     def setUp(self):

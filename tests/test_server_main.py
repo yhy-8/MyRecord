@@ -45,6 +45,29 @@ class ServerMainDeployTests(unittest.TestCase):
             text = server_main._render_systemd("/usr/bin/python3", Path("/srv/myrecord"))
         self.assertIn("ExecStart=/usr/bin/python3 -m backend.main run", text)
 
+    def test_render_systemd_uses_custom_user(self):
+        text = server_main._render_systemd(
+            "/usr/bin/python3", Path("/srv/myrecord"), user="ubuntu"
+        )
+        self.assertIn("User=ubuntu", text)
+
+    def test_resolve_deploy_user_prefers_explicit_then_sudo_user_then_root(self):
+        with patch.dict("os.environ", {"SUDO_USER": "ubuntu"}, clear=False):
+            self.assertEqual("alice", server_main._resolve_deploy_user("alice"))
+            self.assertEqual("ubuntu", server_main._resolve_deploy_user(""))
+        with patch.dict("os.environ", {"SUDO_USER": ""}, clear=False):
+            self.assertEqual("root", server_main._resolve_deploy_user(""))
+
+    def test_deploy_rejects_invalid_python_package_name(self):
+        err = io.StringIO()
+        with patch("server.main._package_name", return_value="myrecord-server"), patch(
+            "sys.stderr", err
+        ), patch("server.main.subprocess.run") as run:
+            rc = server_main.main(["deploy"])
+        self.assertEqual(2, rc)
+        self.assertIn("连字符", err.getvalue())
+        run.assert_not_called()
+
     def test_deploy_requires_root(self):
         err = io.StringIO()
         with patch("server.main.os.geteuid", return_value=1000, create=True), patch(
@@ -63,7 +86,9 @@ class ServerMainDeployTests(unittest.TestCase):
             "server.main._SYSTEMD_UNIT_PATH", server_unit
         ), patch("server.main._venv_dir", return_value=fake_venv), patch(
             "server.main._running_in_venv", return_value=True
-        ), patch("sys.stdout", out), patch("server.main.subprocess.run") as run:
+        ), patch("server.main._chown_tree"), patch("sys.stdout", out), patch(
+            "server.main.subprocess.run"
+        ) as run:
             rc = server_main.main(["deploy"])
         self.assertEqual(0, rc)
 
@@ -100,7 +125,9 @@ class ServerMainDeployTests(unittest.TestCase):
             "server.main._SYSTEMD_UNIT_PATH", server_unit
         ), patch("server.main._venv_dir", return_value=fake_venv), patch(
             "server.main._running_in_venv", return_value=True
-        ), patch("sys.stdout", io.StringIO()), patch("server.main.subprocess.run") as run:
+        ), patch("server.main._chown_tree"), patch("sys.stdout", io.StringIO()), patch(
+            "server.main.subprocess.run"
+        ) as run:
             rc = server_main.main(["deploy"])
         self.assertEqual(0, rc)
         calls = [c.args[0] for c in run.call_args_list]

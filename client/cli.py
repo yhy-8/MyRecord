@@ -239,7 +239,7 @@ def _handle_status(client: SyncClient) -> None:
         return
     console.print(f"今日条目: {status.get('entry_count')}   今日已删: {status.get('tombstone_count')}")
     ai = status.get("ai") or {}
-    model_name = ai.get("model") or ai.get("current_model")
+    model_name = ai.get("model")
     if model_name:
         console.print(f"AI 模型: {model_name}")
     _print_automation_status(status.get("automation") or {})

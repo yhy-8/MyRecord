@@ -12,10 +12,11 @@ MAX_LOG_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 2
 _HANDLER_NAME = "MyRecord.rotating_file"
 
-# 服务端代码通过 logger=getLogger(__name__) 落在 "server.*" 树（含 hub 与 ai）；
-# 另一些代码直接用 "MyRecord" 根 logger。单一 handler 同时挂到这两个根上，避免
-# AI 分析流程与同步请求的日志被静默丢弃。
-_LOGGER_ROOTS = ("MyRecord", "server")
+# 服务端代码通过 logger=getLogger(__name__) 落在当前顶层包名树（默认 "server.*"，
+# 若服务目录被重命名为如 "myrecord_srv" 则自动跟随为 "myrecord_srv.*"）；
+# 另一些代码直接用 "MyRecord" 根 logger。动态挂到这两个根上，避免重命名后日志丢失。
+_PACKAGE_ROOT = (__package__ or "server").split(".")[0]
+_LOGGER_ROOTS = tuple(dict.fromkeys(("MyRecord", _PACKAGE_ROOT)))
 
 
 def configure_logging(

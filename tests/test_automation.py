@@ -175,8 +175,11 @@ class MissingDetectionTests(AutomationBase):
             "## 原始记录流\n\n（当日暂无记录）\n",
             encoding="utf-8",
         )
+        trash = settings.DIARY_DIR / "trash.md"
+        trash.write_text("", encoding="utf-8")
         automation._purge_empty_placeholder_days()
         self.assertTrue(real.exists())
+        self.assertTrue(trash.exists())
         self.assertFalse(placeholder.exists())
 
     def test_scan_marks_newly_missing_as_due_and_empty_period_as_empty(self):

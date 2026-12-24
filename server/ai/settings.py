@@ -4,7 +4,6 @@
 """
 
 import re
-import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -30,12 +29,8 @@ def is_valid_http_url(value: object) -> bool:
 
 
 def _get_config_path() -> Path:
-    """获取 config.yaml 路径；打包（PyInstaller）运行时指向 exe 同级目录。"""
-    if getattr(sys, "frozen", False):
-        base = Path(sys.executable).parent
-    else:
-        base = Path(__file__).resolve().parent.parent
-    return base / "config.yaml"
+    """获取服务端 config.yaml 路径（位于服务目录根）。"""
+    return Path(__file__).resolve().parent.parent / "config.yaml"
 
 
 def _load_config() -> dict:
