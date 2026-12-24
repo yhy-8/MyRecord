@@ -173,7 +173,7 @@ class CRDTSyncAndFanoutTests(ClientSyncE2ETestBase):
         online, pa = self._new_client(self.device_a, root_a, online=True)
         try:
             online.full_sync()
-            state = self.store.today_state()
+            state, _ = self.store.sync_today("check")
             self.assertEqual([], state["entries"])
             self.assertEqual([entry["ts"]], [t["ts"] for t in state["tombstones"]])
             trash = (self.store.records_dir / "trash.md").read_text(encoding="utf-8")

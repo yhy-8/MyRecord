@@ -108,20 +108,6 @@ def parse_entry_block(block: str, date: str) -> dict | None:
     }
 
 
-def parse_day(content: str, date: str) -> tuple[str, list[dict], list[dict]]:
-    """解析某日文件为 ``(头部, 活跃条目, 墓碑)``；以文件内容为准。"""
-    header, blocks = split_day_blocks(content)
-    entries: list[dict] = []
-    tombstones: list[dict] = []
-    for ts, block_text in blocks:
-        parsed = parse_entry_block(block_text, date)
-        if parsed is not None:
-            entries.append(parsed)
-        else:
-            tombstones.append({"ts": ts, "date": date})
-    return header, entries, tombstones
-
-
 # 记录头行正则：供 AI 分析链路按天读取记录正文（见 ai/reports.py）。
 # 正文在遇到下一条标记行或时间行处截止，标记注释不会混入正文。
 RECORD_PATTERN = re.compile(

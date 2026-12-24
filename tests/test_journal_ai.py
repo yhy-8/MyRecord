@@ -109,7 +109,7 @@ class JournalAITests(unittest.TestCase):
             "reasoning_effort": "high",
         }
 
-        ai_client.call_ai("回顾", model, thinking=True, max_tokens=65536)
+        ai_client.call_ai("回顾", model, max_tokens=65536)
 
         payload = post.call_args.kwargs["payload"]
         self.assertEqual({"type": "enabled"}, payload["thinking"])
@@ -118,7 +118,7 @@ class JournalAITests(unittest.TestCase):
         self.assertNotIn("temperature", payload)
 
     @patch("server.ai.ai_client._post_json")
-    def test_deepseek_non_thinking_task_is_explicit(self, post):
+    def test_deepseek_without_reasoning_effort_keeps_temperature(self, post):
         post.return_value = {
             "choices": [{"message": {"role": "assistant", "content": "正文"}}]
         }
@@ -126,12 +126,13 @@ class JournalAITests(unittest.TestCase):
             **self.model,
             "api_url": "https://api.deepseek.com/chat/completions",
             "temperature": 0.2,
+            "reasoning_effort": "",
         }
 
-        ai_client.call_ai("总结", model, thinking=False, max_tokens=4096)
+        ai_client.call_ai("总结", model, max_tokens=4096)
 
         payload = post.call_args.kwargs["payload"]
-        self.assertEqual({"type": "disabled"}, payload["thinking"])
+        self.assertNotIn("thinking", payload)
         self.assertNotIn("reasoning_effort", payload)
         self.assertEqual(0.2, payload["temperature"])
         self.assertEqual(4096, payload["max_tokens"])
@@ -201,7 +202,7 @@ class JournalAITests(unittest.TestCase):
         self.assertFalse(filtered.success)
         self.assertIn(ai_client.OUTPUT_FILTERED_MARKER, filtered.text)
         self.assertFalse(exhausted.success)
-        self.assertTrue(ai_client.is_network_failure(exhausted.text))
+        self.assertIn(ai_client.NETWORK_ERROR_MARKER, exhausted.text)
 
     def test_system_prompt_is_for_controller_supplied_analysis(self):
         prompt = ai_client._build_system_prompt()
@@ -220,7 +221,7 @@ class JournalAITests(unittest.TestCase):
         response = ai_client.call_ai("问题", model)
 
         self.assertFalse(response.success)
-        self.assertTrue(ai_client.is_config_failure(response.text))
+        self.assertIn(ai_client.CONFIG_ERROR_MARKER, response.text)
 
     @patch("server.ai.ai_client._post_json")
     def test_connection_error_is_a_network_failure_from_single_request(self, post):
@@ -229,7 +230,7 @@ class JournalAITests(unittest.TestCase):
         message, success = ai_client.call_ai("自动任务", self.model)
 
         self.assertFalse(success)
-        self.assertTrue(ai_client.is_network_failure(message))
+        self.assertIn(ai_client.NETWORK_ERROR_MARKER, message)
         self.assertEqual(1, post.call_count)
 
 

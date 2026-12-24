@@ -1,4 +1,4 @@
-"""服务端唯一配置模块（server/config.py）：路径推导、zipapp、单模型校验与诊断警告测试。"""
+"""服务端唯一配置模块（server/config.py）：路径推导、zipapp 与单模型校验测试。"""
 
 import tempfile
 import unittest
@@ -41,20 +41,13 @@ class ServerConfigTests(unittest.TestCase):
         self.assertEqual(Path("/abs/data/AnalysisReports"), value["paths"]["analysis_dir"])
         self.assertEqual(Path("/abs/data/Log"), value["paths"]["log_dir"])
 
-    def test_load_malformed_yaml_falls_back_to_defaults(self):
+    def test_load_malformed_or_non_object_yaml_falls_back_to_defaults(self):
         config_file = self.root / "config.yaml"
-        config_file.write_text("server: [unclosed\n", encoding="utf-8")
-        with patch.object(config, "config_path", return_value=config_file):
-            value = config.load()
-        self.assertEqual((self.root / "data").resolve(), value["server"]["data_dir"])
-
-    def test_strict_load_raw_rejects_non_object_root(self):
-        config_file = self.root / "config.yaml"
-        config_file.write_text("[]\n", encoding="utf-8")
-        with patch.object(config, "config_path", return_value=config_file), self.assertRaisesRegex(
-            RuntimeError, "顶层必须是对象"
-        ):
-            config.load_raw(strict=True)
+        for content in ("server: [unclosed\n", "[]\n"):
+            config_file.write_text(content, encoding="utf-8")
+            with patch.object(config, "config_path", return_value=config_file):
+                value = config.load()
+            self.assertEqual((self.root / "data").resolve(), value["server"]["data_dir"])
 
     def test_zipapp_paths_resolve_next_to_server_pyz(self):
         class _FakeZipImporter(zipimport.zipimporter):
@@ -64,7 +57,6 @@ class ServerConfigTests(unittest.TestCase):
         pyz = self.root / "my-record" / "MyRecord-server.pyz"
         fake_loader = _FakeZipImporter(str(pyz))
         with patch.dict(config.__dict__, {"__loader__": fake_loader}):
-            self.assertTrue(config.is_zipapp())
             self.assertEqual(pyz.resolve(), config.zipapp_path())
             self.assertEqual(pyz.resolve().parent, config.server_home())
             self.assertEqual(pyz.resolve().parent / "config.yaml", config.config_path())
@@ -98,36 +90,6 @@ class ServerModelConfigTests(unittest.TestCase):
         self.assertEqual("high", model["reasoning_effort"])
         with self.assertRaisesRegex(RuntimeError, "reasoning_effort 必须是字符串"):
             config.get_model({"model": {"model_id": "m", "reasoning_effort": 123}})
-
-    def test_configuration_warnings_cover_provider_and_fields(self):
-        msg = " ".join(
-            config.configuration_warnings(
-                {
-                    "model": {
-                        "name": "deepseek",
-                        "api_url": "https://api.deepseek.com/chat/completions",
-                        "api_key": None,
-                    },
-                    "automation": {"enabled": "yes"},
-                }
-            )
-        )
-        self.assertIn("api_key 为空", msg)
-        self.assertIn("automation.enabled", msg)
-
-    def test_configuration_warnings_reject_invalid_urls(self):
-        msg = " ".join(
-            config.configuration_warnings(
-                {
-                    "model": {
-                        "name": "bad-url",
-                        "api_url": "http://[",
-                        "api_key": "configured",
-                    }
-                }
-            )
-        )
-        self.assertIn("api_url 无效", msg)
 
 
 if __name__ == "__main__":

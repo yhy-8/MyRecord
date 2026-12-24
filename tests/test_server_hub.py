@@ -64,7 +64,7 @@ class StoreCRDTSyncTest(unittest.TestCase):
             ],
         )
         self.assertTrue(expired2)
-        self.assertEqual([], store.today_state()["entries"])
+        self.assertEqual([], store.sync_today("a")[0]["entries"])
 
     def test_tombstone_always_wins_and_moves_body_to_trash(self):
         records_dir = _tmp_records_dir()
@@ -142,7 +142,7 @@ class StoreCRDTSyncTest(unittest.TestCase):
         store.sync_today("MK8", entries=[{"ts": _today_ts(8), "date": _today(), "text": "hello"}])
         self.assertFalse((records_dir.parent / "state.json").exists())
         restarted = Store(records_dir)
-        self.assertEqual(["hello"], [e["text"] for e in restarted.today_state()["entries"]])
+        self.assertEqual(["hello"], [e["text"] for e in restarted.sync_today("MK8")[0]["entries"]])
 
 
 class RenderTest(unittest.TestCase):
@@ -159,11 +159,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("<summary>\n今日总结\n</summary>", content)
         self.assertEqual("08:00", render._fmt_hhmm(1717200000123))
 
-        _header, entries, tombstones = render.parse_day(content, "2024-01-01")
+        _header, blocks = render.split_day_blocks(content)
+        entries = [
+            parsed
+            for _ts, text in blocks
+            if (parsed := render.parse_entry_block(text, "2024-01-01")) is not None
+        ]
+        tombstone_ts = [ts for ts, text in blocks if not render.is_entry_block(text)]
         self.assertEqual([1717200000123, 1717200060000], [e["ts"] for e in entries])
         self.assertEqual("MK8", entries[0]["device_id"])
         self.assertEqual("", entries[1]["device_id"])
-        self.assertEqual([{"ts": 1717200030000, "date": "2024-01-01"}], tombstones)
+        self.assertEqual([1717200030000], tombstone_ts)
 
 
 class StdioSessionTest(unittest.TestCase):

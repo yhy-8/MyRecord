@@ -27,8 +27,6 @@ from server.ai.ai_client import (
     OUTPUT_TRUNCATED_MARKER,
     RATE_LIMIT_ERROR_MARKER,
     call_ai,
-    is_config_failure,
-    is_network_failure,
 )
 
 
@@ -60,20 +58,20 @@ class CallAIConfigFailureTests(unittest.TestCase):
         model = {**self.model, "model_id": "", "name": ""}
         response = call_ai("问题", model)
         self.assertFalse(response.success)
-        self.assertTrue(is_config_failure(response.text))
+        self.assertIn(CONFIG_ERROR_MARKER, response.text)
 
     def test_invalid_api_url_is_config_failure(self):
         for bad in ("not-a-url", "ftp://host", "https://", "http://"):
             model = {**self.model, "api_url": bad}
             response = call_ai("问题", model)
             self.assertFalse(response.success, f"应判为配置失败: {bad!r}")
-            self.assertTrue(is_config_failure(response.text))
+            self.assertIn(CONFIG_ERROR_MARKER, response.text)
 
     def test_missing_api_key_is_config_failure(self):
         model = {**self.model, "api_key": ""}
         response = call_ai("问题", model)
         self.assertFalse(response.success)
-        self.assertTrue(is_config_failure(response.text))
+        self.assertIn(CONFIG_ERROR_MARKER, response.text)
 
     def test_valid_config_without_network_reports_network_error(self):
         model = {**self.model, "api_url": "https://127.0.0.1:1/never/there"}
@@ -83,7 +81,7 @@ class CallAIConfigFailureTests(unittest.TestCase):
         ):
             response = call_ai("问题", model)
         self.assertFalse(response.success)
-        self.assertTrue(is_network_failure(response.text))
+        self.assertIn(NETWORK_ERROR_MARKER, response.text)
 
 
 class HTTPErrorClassificationTests(unittest.TestCase):
@@ -122,7 +120,7 @@ class HTTPErrorClassificationTests(unittest.TestCase):
             post.side_effect = _http_error(code, "forbidden")
             response = call_ai("问题", self.model)
             self.assertFalse(response.success)
-            self.assertTrue(is_config_failure(response.text), f"status {code}")
+            self.assertIn(CONFIG_ERROR_MARKER, response.text, f"status {code}")
 
     @patch("server.ai.ai_client._post_json")
     def test_5xx_is_network_failure(self, post):
@@ -130,7 +128,7 @@ class HTTPErrorClassificationTests(unittest.TestCase):
             post.side_effect = _http_error(code, "internal")
             response = call_ai("问题", self.model)
             self.assertFalse(response.success)
-            self.assertTrue(is_network_failure(response.text), f"status {code}")
+            self.assertIn(NETWORK_ERROR_MARKER, response.text, f"status {code}")
 
     @patch("server.ai.ai_client._post_json")
     def test_other_4xx_is_interface_error(self, post):
@@ -159,7 +157,7 @@ class HTTPErrorClassificationTests(unittest.TestCase):
             post.side_effect = exc
             response = call_ai("问题", self.model)
             self.assertFalse(response.success)
-            self.assertTrue(is_network_failure(response.text), repr(exc))
+            self.assertIn(NETWORK_ERROR_MARKER, response.text, repr(exc))
 
     @patch("server.ai.ai_client._post_json")
     def test_unexpected_exception_is_interface_error(self, post):
@@ -180,7 +178,7 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         }
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
-        self.assertTrue(is_network_failure(response.text))
+        self.assertIn(NETWORK_ERROR_MARKER, response.text)
 
     @patch("server.ai.ai_client._post_json")
     def test_content_filter_marker(self, post):
@@ -228,9 +226,6 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         self.assertEqual({"type": "enabled"}, ds_payload["thinking"])
         self.assertEqual("high", ds_payload["reasoning_effort"])
         self.assertNotIn("temperature", ds_payload)
-
-        call_ai("问题", model, thinking=False)
-        self.assertNotIn("reasoning_effort", post.call_args.kwargs["payload"])
 
         call_ai("问题", {**self.model, "reasoning_effort": ""})
         self.assertNotIn("reasoning_effort", post.call_args.kwargs["payload"])

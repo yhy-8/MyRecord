@@ -36,15 +36,6 @@ class AIResponse:
         yield self.success
 
 
-def is_network_failure(message: str) -> bool:
-    """Return whether an automation error is safe to retry later."""
-    return NETWORK_ERROR_MARKER in str(message)
-
-
-def is_config_failure(message: str) -> bool:
-    return CONFIG_ERROR_MARKER in str(message)
-
-
 def response_telemetry(response: object) -> dict[str, Any]:
     value = getattr(response, "telemetry", {})
     return dict(value) if isinstance(value, dict) else {}
@@ -203,7 +194,6 @@ def call_ai(
     prompt: str,
     model_config: server_config.ModelDict,
     *,
-    thinking: bool | None = None,
     max_tokens: int | None = None,
     timeout: tuple[float, float] | float | None = None,
 ) -> AIResponse:
@@ -234,7 +224,7 @@ def call_ai(
         urlsplit(api_url).hostname or ""
     ).casefold() == "api.deepseek.com"
     reasoning_effort = str(model_config.get("reasoning_effort") or "").strip()
-    thinking_enabled = bool(reasoning_effort) if thinking is None else bool(thinking)
+    thinking_enabled = bool(reasoning_effort)
     if "temperature" in model_config and not (is_deepseek and thinking_enabled):
         payload["temperature"] = model_config["temperature"]
     effective_max_tokens = (
@@ -242,9 +232,9 @@ def call_ai(
     )
     if effective_max_tokens is not None:
         payload["max_tokens"] = effective_max_tokens
-    if is_deepseek and (thinking is not None or reasoning_effort):
-        payload["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
-    if thinking_enabled and reasoning_effort:
+    if thinking_enabled:
+        if is_deepseek:
+            payload["thinking"] = {"type": "enabled"}
         payload["reasoning_effort"] = reasoning_effort
 
     headers = {

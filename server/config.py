@@ -1,4 +1,4 @@
-"""服务端唯一配置模块：运行根目录推导（源码 / zipapp）、数据目录、单一模型与自动任务校验。
+"""服务端唯一配置模块：运行根目录推导（源码 / zipapp）、数据目录与单一模型校验。
 
 设计约束：
 - 模块导入阶段零磁盘 I/O、零第三方依赖导入、零建目录副作用；
@@ -25,10 +25,6 @@ def zipapp_path() -> Path | None:
     if isinstance(loader, zipimport.zipimporter):
         return Path(loader.archive).resolve()
     return None
-
-
-def is_zipapp() -> bool:
-    return zipapp_path() is not None
 
 
 def server_home() -> Path:
@@ -65,12 +61,8 @@ def _resolve_path(raw: object, base: Path) -> Path:
     return p if _is_absolute_path(p) else (base / p).resolve()
 
 
-def load_raw(*, strict: bool = False) -> dict:
-    """读取服务端 config.yaml 顶层对象。
-
-    ``strict=False``（默认）：YAML 损坏或顶层非对象时回退空 dict，保证同步与部署不崩；
-    ``strict=True``：顶层非对象时抛 ``RuntimeError``（供配置检查使用）。
-    """
+def load_raw() -> dict:
+    """读取服务端 config.yaml 顶层对象；缺失或损坏时回退空 dict，保证同步与部署不崩。"""
     import yaml
 
     path = config_path()
@@ -79,21 +71,13 @@ def load_raw(*, strict: bool = False) -> dict:
     try:
         value = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError:
-        if strict:
-            raise RuntimeError("config.yaml YAML 语法无效")
         return {}
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        if strict:
-            raise RuntimeError("config.yaml 顶层必须是对象")
-        return {}
-    return value
+    return value if isinstance(value, dict) else {}
 
 
 def load() -> dict:
     """加载完整服务端配置：``{server, paths, raw}``。"""
-    raw = load_raw(strict=False)
+    raw = load_raw()
     server_section = raw.get("server") if isinstance(raw.get("server"), dict) else {}
     base = config_path().parent
     data_dir = _resolve_path(server_section.get("data_dir", _DEFAULTS["data_dir"]), base)
@@ -112,7 +96,7 @@ def load() -> dict:
 
 def get_model(raw: dict | None = None) -> ModelDict:
     """校验并返回唯一的 OpenAI 兼容模型配置对象。"""
-    cfg = load_raw(strict=False) if raw is None else raw
+    cfg = load_raw() if raw is None else raw
     if not isinstance(cfg, dict):
         raise RuntimeError("config.yaml 顶层必须是对象")
     raw_model = cfg.get("model")
@@ -140,43 +124,3 @@ def get_model(raw: dict | None = None) -> ModelDict:
     ):
         raise RuntimeError("config.yaml 中 model.reasoning_effort 必须是字符串")
     return model
-
-
-def automation_config(raw: dict | None = None) -> dict:
-    """读取自动任务配置段（非对象时返回 None 交由调用方记错）。"""
-    cfg = load_raw(strict=False) if raw is None else raw
-    return cfg.get("automation", {}) if isinstance(cfg, dict) else {}
-
-
-def configuration_warnings(raw: dict | None = None) -> list[str]:
-    """返回可操作的配置诊断警告（绝不泄露 api_key）。"""
-    cfg = load_raw(strict=False) if raw is None else raw
-    warnings: list[str] = []
-    try:
-        active_model = get_model(cfg)
-    except RuntimeError as error:
-        warnings.append(str(error))
-        active_model = None
-
-    if active_model is not None:
-        api_url = str(active_model.get("api_url") or "").strip()
-        if not is_valid_http_url(api_url):
-            detail = "为空" if not api_url else "无效"
-            warnings.append(
-                f"模型 {active_model.get('name', '未命名')} 的 api_url {detail}，"
-                "总结和报告暂时无法生成。"
-            )
-        if not str(active_model.get("api_key") or "").strip():
-            warnings.append(
-                f"模型 {active_model.get('name', '未命名')} 的 api_key 为空，"
-                "总结和报告暂时无法生成。"
-            )
-
-    automation = cfg.get("automation", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(automation, dict):
-        warnings.append("config.yaml 中 automation 必须是对象")
-    else:
-        for key in ("enabled", "daily_summary", "weekly_report", "monthly_report"):
-            if key in automation and not isinstance(automation[key], bool):
-                warnings.append(f"config.yaml 中 automation.{key} 必须是布尔值")
-    return warnings

@@ -50,7 +50,7 @@ deploy [--user 用户名]                           一键安装并启动 system
 | 文件 | 职责 |
 |---|---|
 | `__main__.py` / `main.py` | 入口与 CLI：`run` / `stdio` / `backup` / `import` / `report` / `deploy` |
-| `config.py` / `config.example.yaml` | 服务端唯一配置源（运行根目录推导、数据目录派生、单一模型校验与诊断） |
+| `config.py` / `config.example.yaml` | 服务端唯一配置源（运行根目录推导、数据目录派生、单一模型校验） |
 | `hub/stdio.py` | 单线程 SSH stdio JSON-Lines 同步会话（`sync_today` 等 7 个操作） |
 | `hub/store.py` | `Records/` 唯一写入者：单锁整日 CRDT 合并（`sync_today`）+ AI 总结写入（`update_summary`） |
 | `hub/render.py` / `hub/atomic_write.py` | 日记格式渲染/解析与原子写 |

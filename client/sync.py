@@ -205,11 +205,6 @@ class SSHTransport:
         self._next_id = 0
         self._manual_hint = ""
 
-    @property
-    def is_connected(self) -> bool:
-        proc = self._proc
-        return proc is not None and proc.poll() is None
-
     def _stderr_text(self) -> str:
         return "\n".join(self._stderr_lines)
 
@@ -347,10 +342,6 @@ class SSHTransport:
             if isinstance(msg, dict) and msg.get("event") == "ready":
                 return proc
 
-    def ensure_connected(self, timeout: float = _HANDSHAKE_TIMEOUT) -> None:
-        with self._lock:
-            self._ensure_connected_locked(timeout=timeout)
-
     def _roundtrip_locked(
         self, proc: subprocess.Popen, req_id: int, line: str, timeout: float
     ) -> dict:
@@ -430,10 +421,6 @@ class SyncClient:
     def _default_command_provider() -> tuple[list[str], str, str]:
         ssh_cfg = config.load()["client"].get("ssh") or {}
         return build_ssh_command(ssh_cfg)
-
-    @property
-    def is_connected(self) -> bool:
-        return self._transport.is_connected
 
     @property
     def target_label(self) -> str:

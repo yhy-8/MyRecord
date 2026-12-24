@@ -160,7 +160,7 @@ class SSHTransportEdgeTests(unittest.TestCase):
     def test_missing_ssh_binary_raises_clear_sync_error(self):
         transport = SSHTransport(lambda: (["__definitely_no_such_ssh_bin__"], "ssh x", "ssh x"))
         with self.assertRaises(SyncError) as ctx:
-            transport.ensure_connected(timeout=2.0)
+            transport.request("ping", timeout=2.0)
         self.assertIn("未找到 ssh 命令", str(ctx.exception))
 
     def test_skips_banner_noise_before_ready_frame(self):

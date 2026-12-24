@@ -277,14 +277,6 @@ class Store:
 
     # ---------- 只读查询 ----------
 
-    def today_state(self) -> dict:
-        today = today_utc8()
-        content = self._read_day(today)
-        _header, entries, tombstones = render.parse_day(content, today)
-        entries.sort(key=lambda e: e["ts"])
-        tombstones.sort(key=lambda t: t["ts"])
-        return {"entries": entries, "tombstones": tombstones}
-
     def today_file_counts(self) -> tuple[int, int]:
         content = self._read_day(today_utc8())
         entry_re = re.compile(
