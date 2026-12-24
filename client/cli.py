@@ -102,7 +102,7 @@ def show_day(arg: str) -> None:
 _SUMMARY_RE = re.compile(r"<summary>(.*?)</summary>", re.DOTALL)
 
 _MARKER_COMMENT_RE = re.compile(
-    r"^[ \t]*<!--\s*(?:myrecord|agentrecord)[^>]*?-->[ \t]*$\n?",
+    r"^[ \t]*<!--\s*myrecord[^>]*?-->[ \t]*$\n?",
     re.MULTILINE,
 )
 
@@ -276,21 +276,26 @@ def _handle_delete(client: SyncClient) -> None:
         return
     client.notify_local_change()
     console.print(
-        f"[cyan][*][/cyan] 已删除本地最新一条（{entry['entry_id']}），"
+        f"[cyan][*][/cyan] 已删除本地最新一条（{entry['ts']}），"
         "正文移入垃圾桶，联网后自动同步。"
     )
 
 
+_last_ts_ms = 0
+
+
 def _write_record(client: SyncClient, text: str) -> None:
     """本地优先写入：始终先落盘，再非阻塞唤醒后台线程同步。"""
-    now = datetime.datetime.now(tz=_UTC8)
-    ts_ms = int(now.timestamp() * 1000)
+    global _last_ts_ms
+    ts_ms = int(datetime.datetime.now(tz=_UTC8).timestamp() * 1000)
+    if ts_ms <= _last_ts_ms:
+        ts_ms = _last_ts_ms + 1
+    _last_ts_ms = ts_ms
+    date = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=_UTC8).date().isoformat()
     entry = {
-        "entry_id": identity.make_entry_id(ts_ms),
-        "device_id": identity.device_name(),
-        "date": now.date().isoformat(),
         "ts": ts_ms,
-        "tag": "",
+        "device_id": identity.device_name(),
+        "date": date,
         "text": text,
     }
     journal.append_record(entry)

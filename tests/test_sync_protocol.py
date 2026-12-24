@@ -39,17 +39,19 @@ class StdioSyncProtocolTest(unittest.TestCase):
         )
 
     def test_empty_sync_today_acts_as_full_pull(self):
-        self._sync(entries=[{"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"}])
+        t1 = _ts(8)
+        self._sync(entries=[{"ts": t1, "date": today_utc8(), "text": "x"}])
         r = self._sync()
         self.assertTrue(r["ok"])
-        self.assertEqual(["a-1"], [e["entry_id"] for e in r["data"]["entries"]])
+        self.assertEqual([t1], [e["ts"] for e in r["data"]["entries"]])
         self.assertNotIn("token", r["data"])
 
     def test_sync_today_merges_entries_from_multiple_devices_gap_free(self):
-        self._sync(entries=[{"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"}])
-        r = self._sync(entries=[{"entry_id": "b-1", "date": today_utc8(), "ts": _ts(9), "text": "y"}])
+        t1, t2 = _ts(8), _ts(9)
+        self._sync(entries=[{"ts": t1, "date": today_utc8(), "text": "x"}])
+        r = self._sync(entries=[{"ts": t2, "date": today_utc8(), "text": "y"}])
         self.assertTrue(r["ok"])
-        self.assertEqual({"a-1", "b-1"}, {e["entry_id"] for e in r["data"]["entries"]})
+        self.assertEqual({t1, t2}, {e["ts"] for e in r["data"]["entries"]})
 
     def test_sync_today_bad_request_when_entries_not_a_list(self):
         r = self.session.handle_request(

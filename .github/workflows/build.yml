@@ -26,8 +26,8 @@ jobs:
         timeout-minutes: 5
         run: python -m unittest discover -s tests -v
 
-      # 全平台通用单文件客户端（Windows / Linux / macOS / Android Termux 共用同一个 MyRecord.pyz）：
-      # 仅依赖纯 Python 包（pyyaml + rich），无需在目标机器拷贝源码或 pip install。
+      # 全平台通用单文件客户端（Windows / Linux / macOS / Android Termux 共用 MyRecord.pyz）：
+      # 内置纯 Python 依赖（pyyaml + rich），直接通过 python3 运行。
       - name: Build universal MyRecord.pyz (client)
         run: |
           mkdir -p build_client dist/client
@@ -48,8 +48,8 @@ jobs:
           python -I dist/client/MyRecord.pyz </dev/null
           ls -lh dist/client/
 
-      # 单文件服务端（MyRecord-server.pyz，零 .venv / 零外部 HTTPS 库 / 内置 tarfile 备份）：
-      # 仅依赖纯 Python 版 pyyaml，HTTP 与备份均使用标准库。
+      # 单文件服务端（MyRecord-server.pyz）：
+      # 内置纯 Python 版 pyyaml，HTTP 请求与 tar.gz 备份均由 Python 标准库实现。
       - name: Build universal MyRecord-server.pyz (server)
         run: |
           mkdir -p build_server dist/server
@@ -58,7 +58,7 @@ jobs:
           find build_server -type d \( -name '*.dist-info' -o -name '__pycache__' \) -exec rm -rf {} +
           cp -r server build_server/server
           find build_server/server -type d -name '__pycache__' -exec rm -rf {} +
-          rm -rf build_server/server/data build_server/server/.venv build_server/server/backups
+          rm -rf build_server/server/data build_server/server/backups
           rm -f build_server/server/config.yaml
           python -m zipapp build_server \
             -m "server.__main__:entrypoint" \

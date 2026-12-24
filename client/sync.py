@@ -1,13 +1,13 @@
-"""客户端同步：基于单条常驻 SSH stdio 管道的整日 CRDT 状态同步（无 outbox.json / state.json）。
+"""客户端同步：基于单条常驻 SSH stdio 管道的整日 CRDT 状态同步。
 
 同步模型：
-- 客户端只维护**一条常驻 SSH 子进程**，按同步“一问一答”收发 JSON-Lines；
-- 认证与加密完全交给 OpenSSH：支持 ``mode: "config"``（复用 `~/.ssh/config`）与
+- 客户端维护**一条常驻 SSH 子进程**，按同步“一问一答”收发 JSON-Lines；
+- 认证与加密交给 OpenSSH：支持 ``mode: "config"``（复用 `~/.ssh/config`）与
   ``mode: "direct"``（显式 host/port/user/identity，强制 `-F none`）两种独立模式；
-- **零额外状态文件**：本地 `Records/<今天>.md`（与 `trash.md`）就是全部本地状态。
-  写入或离线 `/d` 落盘后只需调用 `notify_local_change()`，唯一后台线程把今天整日集合
-  发往服务端做 CRDT 并集（墓碑永远胜过条目）再合并回本地；在线空闲时零流量，离线重连
-  自动完整对账；跨零点未同步的旧内容次日由历史日哈希对账自动以云端覆盖作废。
+- 本地 `Records/<今天>.md` 与 `Records/trash.md` 是全部本地状态。写入或离线 `/d` 落盘后
+  调用 `notify_local_change()`，后台线程把今天整日集合发往服务端做 CRDT 并集（墓碑胜过条目）
+  再合并回本地；在线空闲时零流量，离线重连自动完整对账；跨零点未同步内容次日由历史日哈希对账
+  以云端为准覆盖。
 """
 
 import collections
@@ -64,10 +64,10 @@ def _validate_ssh_token(value: str, label: str, *, forbid_at: bool = False) -> s
 def build_remote_command(remote_dir: str) -> str:
     """构造在远端执行的 POSIX sh 命令：定位服务端并启动 ``stdio`` 子命令。
 
-    按以下顺序自动匹配（同时兼容单文件 zipapp 与源码目录）：
+    支持三种指向形式：
     1. ``remote_dir`` 直接指向单文件 ``MyRecord-server.pyz``；
-    2. ``remote_dir`` 目录内包含 ``MyRecord-server.pyz``（推荐单文件部署，无目录名限制、无需 `.venv`）；
-    3. 源码服务目录（含 ``main.py``，或指向包含 ``server/main.py`` 的父目录）。
+    2. ``remote_dir`` 目录内包含 ``MyRecord-server.pyz``；
+    3. ``remote_dir`` 为源码服务目录（内含 ``main.py``）。
     """
     raw = str(remote_dir or "").strip()
     if not raw:
@@ -84,13 +84,10 @@ def build_remote_command(remote_dir: str) -> str:
         f"d={dir_expr}; "
         'if [ -f "$d" ]; then exec python3 "$d" stdio; fi; '
         'if [ -f "$d/MyRecord-server.pyz" ]; then exec python3 "$d/MyRecord-server.pyz" stdio; fi; '
-        '[ ! -f "$d/main.py" ] && [ -f "$d/server/main.py" ] && d="$d/server"; '
         'd=$(cd -- "$d" && pwd) || exit 1; '
         'cd -- "$(dirname -- "$d")" || exit 1; '
         'pkg=$(basename -- "$d"); '
-        'if [ -x "$d/.venv/bin/python" ]; then '
-        'exec "$d/.venv/bin/python" -m "$pkg.main" stdio; '
-        'else exec python3 -m "$pkg.main" stdio; fi'
+        'exec python3 -m "$pkg.main" stdio'
     )
 
 
@@ -416,7 +413,7 @@ class SSHTransport:
             self._close_locked()
 
 
-# ---------- 同步客户端（整日 CRDT 状态同步，无 outbox.json） ----------
+# ---------- 同步客户端（整日 CRDT 状态同步） ----------
 
 
 class SyncClient:

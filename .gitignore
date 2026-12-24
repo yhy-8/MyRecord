@@ -1,17 +1,13 @@
 __pycache__/
 *.py[cod]
 .idea/
-# Local user data and derived analysis state (client 的同级目录：项目根)。
+# 本地用户数据与报告目录
 Records/
 AnalysisReports/
 Log/
 
-# 服务端运行时数据空间（Records、Trash、报告、日志）。
+# 服务端运行时数据空间（Records、AnalysisReports、Log）
 server/data/
-
-# 历史旧版遗留文件（新版客户端不再生成）
-client/outbox.json
-client/state.json
 
 # 单文件打包临时与产出目录
 *.pyz
@@ -19,13 +15,11 @@ dist/
 build_client/
 build_server/
 
-# 运行时配置：config.example.yaml 是提交的模板，此处是用户实际配置，不入版本库。
-# 服务端 config.yaml 含模型 API Key，客户端 config.yaml 含 SSH 连接配置；
-# 均由用户复制示例后填写，不要提交/分享。
+# 运行时配置：config.example.yaml 是提交模板，config.yaml 含本地密钥/连接配置，不入版本库
 server/config.yaml
 client/config.yaml
 
-# Coverage measurement artifacts.
+# Coverage measurement artifacts
 .coverage
 .coverage.*
 htmlcov/

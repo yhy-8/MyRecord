@@ -84,17 +84,17 @@ class JournalAITests(unittest.TestCase):
         self.assertEqual(0, response.telemetry["usage"]["prompt_tokens"])
 
     @patch("server.ai.ai_client._post_json")
-    def test_structured_output_uses_configured_json_mode(self, post):
+    def test_call_ai_passes_configured_max_tokens(self, post):
         post.return_value = {
             "choices": [{"message": {"role": "assistant", "content": "{}"}}]
         }
-        model = {**self.model, "json_mode": True, "max_tokens": 100000}
+        model = {**self.model, "max_tokens": 100000}
 
-        response = ai_client.call_ai("JSON 任务", model, structured_output=True)
+        response = ai_client.call_ai("JSON 任务", model)
 
         self.assertTrue(response.success)
         payload = post.call_args.kwargs["payload"]
-        self.assertEqual({"type": "json_object"}, payload["response_format"])
+        self.assertNotIn("response_format", payload)
         self.assertEqual(100000, payload["max_tokens"])
 
     @patch("server.ai.ai_client._post_json")

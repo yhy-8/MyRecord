@@ -203,7 +203,6 @@ def call_ai(
     prompt: str,
     model_config: server_config.ModelDict,
     *,
-    structured_output: bool = False,
     thinking: bool | None = None,
     max_tokens: int | None = None,
     timeout: tuple[float, float] | float | None = None,
@@ -247,8 +246,6 @@ def call_ai(
         payload["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
     if thinking_enabled and reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
-    if structured_output and model_config.get("json_mode", False):
-        payload["response_format"] = {"type": "json_object"}
 
     headers = {
         "Authorization": f"Bearer {api_key}",

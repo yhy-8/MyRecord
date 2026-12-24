@@ -32,14 +32,15 @@ class StoreCRDTSyncTest(unittest.TestCase):
     def test_sync_today_dedupes_writes_disk_and_is_idempotent(self):
         records_dir = _tmp_records_dir()
         store = Store(records_dir)
+        t1, t2 = _today_ts(8), _today_ts(9)
         entries = [
-            {"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "hello"},
-            {"entry_id": "b-1", "date": _today(), "ts": _today_ts(9), "tag": "", "text": "world"},
+            {"ts": t1, "date": _today(), "text": "hello"},
+            {"ts": t2, "date": _today(), "text": "world"},
         ]
         state, expired = store.sync_today("a", date=_today(), entries=entries)
         self.assertFalse(expired)
         self.assertTrue((records_dir / f"{_today()}.md").is_file())
-        self.assertEqual(["a-1", "b-1"], [e["entry_id"] for e in state["entries"]])
+        self.assertEqual([t1, t2], [e["ts"] for e in state["entries"]])
         self.assertNotIn("token", state)
 
         # 幂等重推：零磁盘重写
@@ -58,8 +59,8 @@ class StoreCRDTSyncTest(unittest.TestCase):
             "a",
             date=_today(),
             entries=[
-                {"entry_id": "today-1", "date": _today(), "ts": _today_ts(8), "text": "ok"},
-                {"entry_id": "old-1", "date": "2000-01-01", "ts": 946684800000, "text": "历史"},
+                {"ts": _today_ts(8), "date": _today(), "text": "ok"},
+                {"ts": 946684800000, "date": "2000-01-01", "text": "历史"},
             ],
         )
         self.assertTrue(expired2)
@@ -69,18 +70,18 @@ class StoreCRDTSyncTest(unittest.TestCase):
         records_dir = _tmp_records_dir()
         store = Store(records_dir)
         ts = _today_ts(9)
-        entry = {"entry_id": str(ts), "date": _today(), "ts": ts, "tag": "", "text": "将被删"}
+        entry = {"ts": ts, "date": _today(), "text": "将被删"}
         store.sync_today("a", entries=[entry])
 
         # 同一请求内或后续请求再带该 entry，均不得复活
         state, expired = store.sync_today(
             "b",
             entries=[entry],
-            deletes=[{"entry_id": str(ts), "date": _today(), "entry": entry}],
+            deletes=[{"ts": ts, "date": _today(), "entry": entry}],
         )
         self.assertFalse(expired)
         self.assertEqual([], state["entries"])
-        self.assertEqual(ts, state["tombstones"][0]["entry_ts"])
+        self.assertEqual([{"ts": ts, "date": _today()}], state["tombstones"])
         self.assertIn("将被删", (records_dir / "trash.md").read_text(encoding="utf-8"))
 
         # 另一台离线客户端随后再同步该条目：仍不得复活且零写盘
@@ -90,17 +91,31 @@ class StoreCRDTSyncTest(unittest.TestCase):
         self.assertEqual(1, len(state2["tombstones"]))
         writer.assert_not_called()
 
+    def test_delete_without_body_writes_tombstone_without_blank_trash_entry(self):
+        """缺失被删正文（entry=None）时仅写墓碑占位，不向 trash.md 写入空行。"""
+        records_dir = _tmp_records_dir()
+        store = Store(records_dir)
+        ts = _today_ts(10)
+        state, expired = store.sync_today(
+            "b",
+            date=_today(),
+            deletes=[{"ts": ts, "date": _today(), "entry": None}],
+        )
+        self.assertFalse(expired)
+        self.assertEqual([{"ts": ts, "date": _today()}], state["tombstones"])
+        self.assertFalse((records_dir / "trash.md").exists())
+
     def test_sync_today_preserves_original_device_id_and_conflict_keeps_file(self):
         store = Store(_tmp_records_dir())
         store.sync_today(
             "relay-dev",
             entries=[
-                {"entry_id": "1000", "device_id": "MK8", "date": _today(), "ts": 1000, "text": "原始"}
+                {"ts": 1000, "device_id": "MK8", "date": _today(), "text": "原始"}
             ],
         )
         state, _ = store.sync_today(
             "vivo",
-            entries=[{"entry_id": "1000", "device_id": "vivo", "date": _today(), "ts": 1000, "text": "被改"}],
+            entries=[{"ts": 1000, "device_id": "vivo", "date": _today(), "text": "被改"}],
         )
         self.assertEqual("原始", state["entries"][0]["text"])
         self.assertEqual("MK8", state["entries"][0]["device_id"])
@@ -113,7 +128,7 @@ class StoreCRDTSyncTest(unittest.TestCase):
             state, expired = store.sync_today(
                 "MK8",
                 date="2026-07-14",
-                entries=[{"entry_id": "100", "date": "2026-07-14", "ts": 100, "text": "午夜前"}],
+                entries=[{"ts": 100, "date": "2026-07-14", "text": "午夜前"}],
             )
         self.assertFalse(expired)
         self.assertEqual(1, len(state["entries"]))
@@ -124,26 +139,31 @@ class StoreCRDTSyncTest(unittest.TestCase):
         records_dir = _tmp_records_dir()
         store = Store(records_dir)
         self.assertFalse(hasattr(store, "data"))
-        store.sync_today("MK8", entries=[{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "text": "hello"}])
+        store.sync_today("MK8", entries=[{"ts": _today_ts(8), "date": _today(), "text": "hello"}])
         self.assertFalse((records_dir.parent / "state.json").exists())
         restarted = Store(records_dir)
         self.assertEqual(["hello"], [e["text"] for e in restarted.today_state()["entries"]])
 
 
 class RenderTest(unittest.TestCase):
-    def test_render_blocks_and_interleaved_tombstone_and_utc8(self):
-        entries = [
-            {"entry_id": "a-1", "date": "2024-01-01", "ts": 1704067200, "tag": "", "text": "first"},
-            {"entry_id": "c-1", "date": "2024-01-01", "ts": 1704067260, "tag": "[引用]", "text": "third"},
-        ]
-        tombstones = [
-            {"entry_id": "b-1", "date": "2024-01-01", "entry_ts": 1704067230},
-        ]
-        text = render.render_day_file("2024-01-01", entries, tombstones, summary="今日总结")
-        self.assertIn("<summary>\n今日总结\n</summary>", text)
-        self.assertLess(text.index("first"), text.index("myrecord-tombstone-time:b-1"))
-        self.assertLess(text.index("myrecord-tombstone-time:b-1"), text.index("third"))
+    def test_render_parse_roundtrip_and_utc8_time(self):
+        content = (
+            render.day_header("2024-01-01", "今日总结")
+            + render.entry_block({"ts": 1717200000123, "device_id": "MK8", "text": "first"})
+            + "\n"
+            + render.tombstone_block(1717200030000)
+            + "\n"
+            + render.entry_block({"ts": 1717200060000, "device_id": "", "text": "third"})
+            + "\n"
+        )
+        self.assertIn("<summary>\n今日总结\n</summary>", content)
         self.assertEqual("08:00", render._fmt_hhmm(1717200000123))
+
+        _header, entries, tombstones = render.parse_day(content, "2024-01-01")
+        self.assertEqual([1717200000123, 1717200060000], [e["ts"] for e in entries])
+        self.assertEqual("MK8", entries[0]["device_id"])
+        self.assertEqual("", entries[1]["device_id"])
+        self.assertEqual([{"ts": 1717200030000, "date": "2024-01-01"}], tombstones)
 
 
 class StdioSessionTest(unittest.TestCase):
@@ -163,20 +183,19 @@ class StdioSessionTest(unittest.TestCase):
 
     def test_ping_sync_today_and_status(self):
         self.assertTrue(self.session.handle_request({"id": 1, "op": "ping"})["ok"])
+        ts = _today_ts(8)
         resp = self.session.handle_request(
             {
                 "id": 2,
                 "op": "sync_today",
                 "device": "MK8",
                 "date": _today(),
-                "entries": [
-                    {"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "x"}
-                ],
+                "entries": [{"ts": ts, "date": _today(), "text": "x"}],
                 "deletes": [],
             }
         )
         self.assertTrue(resp["ok"])
-        self.assertEqual(["a-1"], [e["entry_id"] for e in resp["data"]["entries"]])
+        self.assertEqual([ts], [e["ts"] for e in resp["data"]["entries"]])
         self.assertNotIn("token", resp["data"])
 
         status = self.session.handle_request({"id": 3, "op": "status", "device": "MK8"})
@@ -191,14 +210,14 @@ class StdioSessionTest(unittest.TestCase):
         self.assertFalse(resp["ok"])
         self.assertEqual(422, resp["code"])
 
-        for removed in ("push", "pull", "admin_retry", "admin_model"):
-            r = self.session.handle_request({"id": 1, "op": removed})
+        for unknown in ("push", "pull", "admin_retry", "admin_model"):
+            r = self.session.handle_request({"id": 1, "op": unknown})
             self.assertFalse(r["ok"])
             self.assertEqual(404, r["code"])
 
     def test_records_list_and_file_with_traversal_guard(self):
         self.records_dir.mkdir(parents=True, exist_ok=True)
-        (self.records_dir / "2024-01-01.md").write_text("# 2024-01-01\n旧日记\n", encoding="utf-8")
+        (self.records_dir / "2024-01-01.md").write_text("# 2024-01-01\n历史日记\n", encoding="utf-8")
         (self.records_dir / "notes.md").write_text("杂项文件不应进清单\n", encoding="utf-8")
         (self.records_dir / "trash.md").write_text("<!-- myrecord-time:1 -->\n**08:00:** 已删\n", encoding="utf-8")
 
@@ -209,7 +228,7 @@ class StdioSessionTest(unittest.TestCase):
 
         day = self.session.handle_request({"id": 2, "op": "records_file", "name": "2024-01-01"})
         self.assertTrue(day["ok"])
-        self.assertIn("旧日记", day["data"]["content"])
+        self.assertIn("历史日记", day["data"]["content"])
 
         trash = self.session.handle_request({"id": 3, "op": "records_file", "name": "trash"})
         self.assertTrue(trash["ok"])

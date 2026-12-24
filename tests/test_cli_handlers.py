@@ -131,7 +131,7 @@ class HandleDeleteTests(unittest.TestCase):
 
     def test_handle_delete_success_offline(self):
         client = Mock()
-        entry = {"entry_id": "e-1", "date": _TODAY, "ts": 123, "text": "x"}
+        entry = {"ts": 1717200000123, "date": _TODAY, "text": "x"}
         with patch.object(cli_app, "journal") as journal:
             journal.latest_local_entry.return_value = entry
             journal.delete_record.return_value = True

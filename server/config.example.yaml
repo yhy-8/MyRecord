@@ -21,7 +21,6 @@ server:
 model:
   name: "deepseek-chat"              # 展示名（可选，留空默认同 model_id）
   model_id: "deepseek-chat"          # 请求接口时发送的模型标识
-  json_mode: true
   reasoning_effort: "high"           # thinking 深度（所有 AI 任务统一生效，按厂商支持的值填写如 low/medium/high；留空则关闭/不下发）
   api_url: "https://api.deepseek.com/chat/completions"
   api_key: ""                        # ← 在这里填入你的模型 API Key（服务端唯一的模型密钥）
@@ -31,9 +30,3 @@ automation:
   daily_summary: true
   weekly_report: true
   monthly_report: true
-
-# Records / AnalysisReports / Log 默认自动继承上方 server.data_dir，无需重复填写；
-# 如需单独覆写，可取消注释：
-# diary_dir: "./data/Records"
-# analysis_dir: "./data/AnalysisReports"
-# log_dir: "./data/Log"

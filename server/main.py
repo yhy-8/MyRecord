@@ -1,8 +1,7 @@
 """服务端 CLI：后台 AI/备份常驻（run）、SSH stdio 同步会话（stdio）、备份、导入、手动报告、一键部署。
 
-服务端不监听任何网络端口、不做 TLS/Token 鉴权；数据同步完全由客户端通过 SSH 调起
-`stdio` 子命令走 stdin/stdout JSON-Lines 完成。生产推荐单文件 `MyRecord-server.pyz`
-（零 `.venv`、零 `pip`），同时保留源码目录直接调试能力。
+服务端不监听任何网络端口；数据同步由客户端通过 SSH 调起 `stdio` 子命令走
+stdin/stdout JSON-Lines 完成。支持单文件 `MyRecord-server.pyz` 与源码目录两种运行方式。
 """
 
 import argparse
@@ -23,7 +22,7 @@ from .hub.store import Store
 _SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/myrecord-server.service")
 
 
-def _make_stdio_callbacks(paths: dict, raw_config: dict) -> dict:
+def _make_stdio_callbacks(paths: dict) -> dict:
     """构造供 stdio 会话使用的报告读取、自动任务状态与 AI 模型信息回调。"""
     from .ai import automation as ai_automation
 
@@ -49,13 +48,14 @@ def _make_stdio_callbacks(paths: dict, raw_config: dict) -> dict:
             return None
 
     def automation_status() -> dict:
+        raw = config.load()["raw"]
         return ai_automation.automation_status_snapshot(
-            analysis_dir, records_dir=records_dir, raw_config=raw_config
+            analysis_dir, records_dir=records_dir, raw_config=raw
         )
 
     def status_ai() -> dict:
         try:
-            model = config.get_model(raw_config)
+            model = config.get_model(config.load()["raw"])
             label = str(model.get("name") or model.get("model_id") or "").strip()
         except Exception:
             label = ""
@@ -80,7 +80,6 @@ def _command_run(args: argparse.Namespace) -> int:
     from .ai import logging_config as ai_logging
 
     ai_logging.configure_logging(paths["log_dir"])
-    ai_automation.purge_empty_placeholder_days(records_dir=paths["records_dir"])
     ai_automation.clear_stale_running(analysis_dir=paths["analysis_dir"])
 
     print(
@@ -113,7 +112,7 @@ def _command_stdio(args: argparse.Namespace) -> int:
     from .ai import logging_config as ai_logging
 
     ai_logging.configure_logging(paths["log_dir"])
-    callbacks = _make_stdio_callbacks(paths, cfg["raw"])
+    callbacks = _make_stdio_callbacks(paths)
     return hub_stdio.serve_stdio(store, **callbacks)
 
 
@@ -260,8 +259,6 @@ def _render_systemd(
 def _api_config_status(raw: dict) -> str:
     if not isinstance(raw, dict):
         return "未配置模型（创建 config.yaml 并填入 model.api_key）"
-    if "models" in raw and "model" not in raw:
-        return "配置格式已变更：请把旧版 models 列表改为单一 model 对象"
     model = raw.get("model")
     if not isinstance(model, dict):
         return "未配置模型（创建 config.yaml 并填入 model.api_key）"
@@ -274,8 +271,8 @@ def _api_config_status(raw: dict) -> str:
 def _command_deploy(args: argparse.Namespace) -> int:
     """一键安装并启动单个 systemd 后台调度服务（需 root，仅 Linux）。
 
-    - 单文件 MyRecord-server.pyz（推荐）：零 `.venv`、零 `pip`、任意目录名直接注册；
-    - 源码目录：直接使用当前 Python 解释器注册（要求已安装 pyyaml 且目录为合法包名）。
+    - 单文件 MyRecord-server.pyz：直接使用系统 python3 注册 systemd，任意目录名均可用；
+    - 源码目录：使用当前 Python 解释器注册（要求已安装 pyyaml 且目录为合法包名）。
     """
     archive = config.zipapp_path()
     if archive is None:
@@ -326,7 +323,7 @@ def _command_deploy(args: argparse.Namespace) -> int:
     server_dest.parent.mkdir(parents=True, exist_ok=True)
     redeployed = server_dest.exists()
     if redeployed:
-        print("检测到已部署的同名服务：先关停旧服务，再覆盖新单元并重新启动。")
+        print("检测到已部署的同名服务：先关停原服务，再覆盖单元并重新启动。")
         subprocess.run(["systemctl", "stop", "myrecord-server"], check=False)
 
     server_dest.write_text(
@@ -337,7 +334,7 @@ def _command_deploy(args: argparse.Namespace) -> int:
     subprocess.run(["systemctl", "start", "myrecord-server"], check=True)
 
     mode_desc = (
-        f"单文件 zipapp {archive.as_posix()}（零 .venv / 零 pip）"
+        f"单文件 zipapp {archive.as_posix()}"
         if archive is not None
         else f"源码目录（解释器 {sys.executable}）"
     )
@@ -358,11 +355,6 @@ def _command_deploy(args: argparse.Namespace) -> int:
     )
     print("· 数据备份 ：每周自动备份已内置（Python 标准库 tarfile，默认备份到 backups/，")
     print(f"  保留最近 7 份；手动备份可执行 {backup_cmd}）")
-    if archive is not None and (service_home / ".venv").exists():
-        print(
-            f"· 清理提示 ：检测到旧虚拟环境 {(service_home / '.venv').as_posix()}，"
-            "单文件模式已不再需要，可按需删除。"
-        )
     if config_missing:
         print("· 配置提醒 ：未找到 config.yaml，请写入配置并填入 model.api_key 后 restart。")
     return 0

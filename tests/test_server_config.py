@@ -41,16 +41,6 @@ class ServerConfigTests(unittest.TestCase):
         self.assertEqual(Path("/abs/data/AnalysisReports"), value["paths"]["analysis_dir"])
         self.assertEqual(Path("/abs/data/Log"), value["paths"]["log_dir"])
 
-    def test_load_rejects_identical_diary_and_analysis_dir(self):
-        config_file = self.root / "config.yaml"
-        config_file.write_text(
-            "diary_dir: ./same\nanalysis_dir: ./same\n", encoding="utf-8"
-        )
-        with patch.object(config, "config_path", return_value=config_file), self.assertRaisesRegex(
-            RuntimeError, "不能相同"
-        ):
-            config.load()
-
     def test_load_malformed_yaml_falls_back_to_defaults(self):
         config_file = self.root / "config.yaml"
         config_file.write_text("server: [unclosed\n", encoding="utf-8")
@@ -95,13 +85,11 @@ class ServerModelConfigTests(unittest.TestCase):
         self.assertEqual("deepseek-chat", model["name"])
         self.assertEqual("deepseek-chat", model["model_id"])
 
-    def test_legacy_models_list_is_rejected_clearly(self):
-        with self.assertRaisesRegex(RuntimeError, "单一 model 对象"):
-            config.get_model({"models": [{"name": "m1"}]})
-
     def test_missing_or_malformed_model_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "未配置 model"):
             config.get_model({})
+        with self.assertRaisesRegex(RuntimeError, "未配置 model"):
+            config.get_model({"models": [{"name": "m1"}]})
         with self.assertRaisesRegex(RuntimeError, "model 必须是对象"):
             config.get_model({"model": "bad"})
 
@@ -124,7 +112,6 @@ class ServerModelConfigTests(unittest.TestCase):
                 }
             )
         )
-        self.assertIn("json_mode", msg)
         self.assertIn("api_key 为空", msg)
         self.assertIn("automation.enabled", msg)
 

@@ -1,20 +1,16 @@
-"""自动任务调度：单循环文件判定 + 固定 24 次阶梯退避重试。
+"""自动任务调度：单循环文件判定与固定 24 次阶梯退避重试。
 
-设计极简化：
-- 三种任务（昨日总结 / 上周周报 / 上月月报）互不依赖，每 60 秒轮询直接检查实际文件
-  （无需 15 分钟扫描 + 1 分钟执行双层状态机）；
-- `ok` / `empty` / `pending` / `unconfigured` 始终按磁盘文件与当前配置实时推导；
-  `.automation-state.json` 仅持久化运行态（`running`）与失败重试态（`failed` / `blocked`）；
-- 服务端仅挂单个后台调度进程：启动时调用 `clear_stale_running()` 清除上次异常中断残留的
-  `running` 标记，不再需要依赖猜测性的超时阈值；
+- 昨日总结、上周周报、上月月报三种任务互不依赖，每 60 秒轮询检查磁盘产物并执行到期任务；
+- `ok` / `empty` / `pending` / `unconfigured` 按磁盘文件与当前配置实时推导，
+  `.automation-state.json` 持久化运行态（`running`）与失败重试态（`failed` / `blocked`）；
+- 守护进程启动时调用 `clear_stale_running()` 清除上次异常中断的 `running` 标记；
 - 失败重试策略固定内置（60 秒粒度）：`1分 → 5分 → 15分 → 30分 → 每小时 × 20`，
-  共 **24 次重试**，总跨度 **20 小时 51 分钟**（保守超过 20 小时）。
+  共 24 次重试，总跨度 20 小时 51 分钟。
 """
 
 import datetime
 import json
 import logging
-import re
 from pathlib import Path
 
 from .. import config as server_config
@@ -25,6 +21,7 @@ from .reports import (
     REPORT_BUSY_MESSAGE,
     existing_logs,
     generate_analysis_report,
+    period_records,
     report_path,
     summarize_diary,
 )
@@ -42,7 +39,7 @@ _STATE_FILE = ".automation-state.json"
 
 
 def _now() -> datetime.datetime:
-    """当前 UTC+8 墙钟时间（naive，与既有状态文件格式一致）。"""
+    """当前 UTC+8 墙钟时间（naive）。"""
     return datetime.datetime.now(tz=_UTC8).replace(tzinfo=None)
 
 
@@ -85,7 +82,7 @@ def _save_state(analysis_dir: Path, state: dict) -> None:
 
 
 def clear_stale_running(*, analysis_dir: Path | None = None) -> None:
-    """后台调度进程启动时调用：清除上次异常崩溃/重启残留的 `running` 标记。"""
+    """后台调度进程启动时调用：清除上次异常中断的 `running` 标记。"""
     base = (
         Path(analysis_dir)
         if analysis_dir is not None
@@ -103,35 +100,6 @@ def clear_stale_running(*, analysis_dir: Path | None = None) -> None:
             changed = True
     if changed:
         _save_state(base, state)
-
-
-def purge_empty_placeholder_days(*, records_dir: Path | None = None) -> None:
-    """启动时清除空占位日记文件（正文无任何记录/墓碑标记；严格跳过 `trash.md`）。"""
-    directory = (
-        Path(records_dir)
-        if records_dir is not None
-        else server_config.load()["paths"]["records_dir"]
-    )
-    if not directory.is_dir():
-        return
-    for path in directory.glob("*.md"):
-        if path.stem == "trash":
-            continue
-        try:
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            continue
-        body = re.sub(r"<summary>.*?</summary>", "", content, flags=re.DOTALL)
-        is_placeholder = not (
-            re.search(r"myrecord-(?:time|device|tombstone-time):", body)
-            or re.search(r"\*\*\d{2}:\d{2}", body)
-        )
-        if is_placeholder:
-            try:
-                path.unlink()
-                logger.info("purged_empty_placeholder date=%s", path.stem)
-            except OSError:
-                pass
 
 
 # ---------- 目标周期与磁盘产物判定 ----------
@@ -161,21 +129,25 @@ def _file_state(
     records_dir: Path,
     analysis_dir: Path,
 ) -> str:
-    """严格以磁盘文件判定任务现状：``empty``（无记录）/ ``done``（已有产物）/ ``missing``（待生成）。"""
+    """严格以磁盘文件判定任务现状：``empty``（无有效记录）/ ``done``（已有产物）/ ``missing``（待生成）。"""
     if task == "daily_summary":
         path = records_dir / f"{target['start']}.md"
         if not path.exists():
             return "empty"
         try:
-            summary = _format.extract_summary(path.read_text(encoding="utf-8")).strip()
+            content = path.read_text(encoding="utf-8")
         except OSError:
             return "done"
-        return "missing" if summary in {"", "(无)", "(无总结)", _format.DEFAULT_SUMMARY} else "done"
+        if not period_records([(target["start"], content)]):
+            return "empty"
+        summary = _format.extract_summary(content).strip()
+        return "missing" if summary in {"", "(无总结)", _format.DEFAULT_SUMMARY} else "done"
 
     kind = "weekly" if task == "weekly_report" else "monthly"
     start = datetime.date.fromisoformat(target["start"])
     end = datetime.date.fromisoformat(target["end"])
-    if not existing_logs(start, end, records_dir=records_dir):
+    logs = existing_logs(start, end, records_dir=records_dir)
+    if not logs or not period_records(logs):
         return "empty"
     path = report_path(kind, start, end, analysis_dir=analysis_dir)
     return "missing" if not path.exists() else "done"

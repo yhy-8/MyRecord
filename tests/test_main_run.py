@@ -41,17 +41,16 @@ class RunAndStdioCommandTests(unittest.TestCase):
         import server.ai.automation as automation
         import server.hub.backup as backup
 
-        with patch.object(automation, "purge_empty_placeholder_days") as purge, patch.object(
-            automation, "clear_stale_running"
-        ) as clear_run, patch.object(automation, "run_due_automatic_tasks") as run_due, patch.object(
-            backup, "run_backup_if_due"
-        ) as run_bak, patch("server.ai.logging_config.configure_logging"), patch(
-            "server.main.print"
-        ), patch("server.main.time.sleep", side_effect=KeyboardInterrupt):
+        with patch.object(automation, "clear_stale_running") as clear_run, patch.object(
+            automation, "run_due_automatic_tasks"
+        ) as run_due, patch.object(backup, "run_backup_if_due") as run_bak, patch(
+            "server.ai.logging_config.configure_logging"
+        ), patch("server.main.print"), patch(
+            "server.main.time.sleep", side_effect=KeyboardInterrupt
+        ):
             rc = server_main._command_run(argparse.Namespace())
 
         self.assertEqual(0, rc)
-        purge.assert_called_once()
         clear_run.assert_called_once()
         run_due.assert_called_once()
         run_bak.assert_called_once_with(self.data_dir)
@@ -61,7 +60,7 @@ class RunAndStdioCommandTests(unittest.TestCase):
         today = today_utc8()
         store.sync_today(
             "cb",
-            entries=[{"entry_id": "a-1", "date": today, "ts": 1788652800000, "tag": "", "text": "hello"}],
+            entries=[{"ts": 1788652800000, "date": today, "text": "hello"}],
         )
         reports = self.data_dir / "AnalysisReports" / "Weekly"
         reports.mkdir(parents=True, exist_ok=True)
@@ -101,6 +100,17 @@ class RunAndStdioCommandTests(unittest.TestCase):
         st = captured["automation_status"]()
         self.assertIn("tasks", st)
         self.assertEqual({"model": "deepseek-chat"}, captured["status_ai"]())
+
+        # 会话期间配置变更应实时反映在 status 回调中
+        self.raw_config = {
+            "model": {
+                "name": "deepseek-flash",
+                "model_id": "deepseek-flash",
+                "api_url": "https://x",
+                "api_key": "k",
+            }
+        }
+        self.assertEqual({"model": "deepseek-flash"}, captured["status_ai"]())
 
 
 class MainDispatchTest(unittest.TestCase):

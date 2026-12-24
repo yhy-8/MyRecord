@@ -117,7 +117,8 @@ class SSHCommandBuilderTests(unittest.TestCase):
         self.assertIn('if [ -f "$d" ]; then exec python3 "$d" stdio; fi;', cmd)
         self.assertIn('if [ -f "$d/MyRecord-server.pyz" ]; then exec python3 "$d/MyRecord-server.pyz" stdio; fi;', cmd)
         self.assertIn('pkg=$(basename -- "$d")', cmd)
-        self.assertIn('-m "$pkg.main" stdio', cmd)
+        self.assertIn('exec python3 -m "$pkg.main" stdio', cmd)
+        self.assertNotIn(".venv", cmd)
 
     def test_remote_command_executes_real_pyz_and_renamed_source_on_posix(self):
         if sys.platform == "win32":
@@ -258,7 +259,7 @@ class CRDTBackgroundSyncTests(SyncClientEdgeBase):
         1) 返回的云端 delta 不得复活本地已删的 E1；
         2) 代际号 _local_gen 递增，后台线程立即自动补发第二次 sync_today 把墓碑同步到云端。
         """
-        entry = {"entry_id": "1717200100", "device_id": "edge-host", "date": _TODAY, "ts": 1717200100, "tag": "", "text": "刚写就删"}
+        entry = {"ts": 1717200100000, "device_id": "edge-host", "date": _TODAY, "text": "刚写就删"}
         journal.append_record(entry)
         self.client.notify_local_change()
 
@@ -274,7 +275,7 @@ class CRDTBackgroundSyncTests(SyncClientEdgeBase):
                 self.client.notify_local_change()
                 return {"ok": True, "data": {"entries": [entry], "tombstones": []}}
             done.set()
-            return {"ok": True, "data": {"entries": [], "tombstones": [{"entry_id": entry["entry_id"], "date": _TODAY, "entry_ts": entry["ts"]}]}}
+            return {"ok": True, "data": {"entries": [], "tombstones": [{"ts": entry["ts"], "date": _TODAY}]}}
 
         self.client._call_raw = fake_raw
         thread = threading.Thread(
@@ -284,11 +285,32 @@ class CRDTBackgroundSyncTests(SyncClientEdgeBase):
         )
         thread.start()
         self.assertTrue(done.wait(timeout=3.0), "后台线程应立即自动补发第二次同步推送墓碑")
-        self.assertEqual([entry["entry_id"]], [d["entry_id"] for d in seen_payloads[1]["deletes"]])
+        self.assertEqual([entry["ts"]], [d["ts"] for d in seen_payloads[1]["deletes"]])
         # 本地文件仍为墓碑，未被第一次返回的云端条目复活
         day_text = (self.records / f"{_TODAY}.md").read_text(encoding="utf-8")
         self.assertNotIn("刚写就删", day_text)
-        self.assertIn("myrecord-tombstone-time:1717200100", day_text)
+        self.assertIn("myrecord-tombstone-time:1717200100000", day_text)
+
+    def test_today_local_state_handles_missing_and_present_trash_bodies(self):
+        day_file = self.records / f"{_TODAY}.md"
+        day_file.write_text(
+            f"# {_TODAY}\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n"
+            "## 原始记录流\n\n"
+            "<!-- myrecord-tombstone-time:1717200100000 -->\n"
+            "<!-- myrecord-tombstone-time:1717200200000 -->\n",
+            encoding="utf-8",
+        )
+        (self.records / "trash.md").write_text(
+            "<!-- myrecord-time:1717200200000 -->\n**09:30:** 已删正文\n",
+            encoding="utf-8",
+        )
+        entries, deletes = journal.today_local_state(_TODAY)
+        self.assertEqual([], entries)
+        by_ts = {d["ts"]: d for d in deletes}
+        self.assertIsNone(by_ts[1717200100000]["entry"])
+        self.assertEqual(1717200100000, by_ts[1717200100000]["ts"])
+        self.assertIsNotNone(by_ts[1717200200000]["entry"])
+        self.assertEqual("已删正文", by_ts[1717200200000]["entry"]["text"])
 
 
 class HistoryAndReportSyncEdgeTests(SyncClientEdgeBase):

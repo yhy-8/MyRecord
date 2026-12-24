@@ -1,4 +1,4 @@
-"""客户端本地助手测试：SSH 双模式配置、设备身份、毫秒时间戳 id、打包路径与入口。"""
+"""客户端本地助手测试：SSH 双模式配置、设备身份、打包路径与入口。"""
 
 import tempfile
 import unittest
@@ -11,16 +11,7 @@ from client import identity
 from client import sync as client_sync
 
 
-class ClientEntryIdTests(unittest.TestCase):
-    """条目标识 = 写入毫秒时间戳：时间戳即 id，去重 / 删除直接按时间戳比对。"""
-
-    def test_entry_id_is_the_ts_string(self):
-        i1 = identity.make_entry_id(1717200000123)
-        self.assertEqual(i1, "1717200000123")
-        self.assertEqual(i1, identity.make_entry_id(1717200000123))
-        self.assertNotEqual(i1, identity.make_entry_id(1717200000124))
-        self.assertEqual(identity.make_entry_id(1717200000124), "1717200000124")
-
+class ClientIdentityTests(unittest.TestCase):
     def test_device_name_defaults_to_hostname(self):
         with patch.object(
             client_config, "load", return_value={"client": {"device_name": ""}}
@@ -33,11 +24,9 @@ class ClientEntryIdTests(unittest.TestCase):
         ), patch.object(identity, "_hostname", return_value="myhost"):
             self.assertEqual("MyLaptop", identity.device_name())
 
-    def test_no_credentials_helpers_remain(self):
-        self.assertFalse(hasattr(identity, "credentials_path"))
-        self.assertFalse(hasattr(identity, "load"))
-        self.assertFalse(hasattr(identity, "save"))
-        self.assertFalse(hasattr(identity, "require"))
+    def test_identity_only_exposes_device_name_helpers(self):
+        for name in ("credentials_path", "load", "save", "require", "make_entry_id"):
+            self.assertFalse(hasattr(identity, name))
 
 
 class ClientConfigTests(unittest.TestCase):

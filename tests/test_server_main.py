@@ -82,7 +82,6 @@ class ServerMainDeployTests(unittest.TestCase):
         server_unit = self.root / "systemd" / "myrecord-server.service"
         home = self.root / "my-record"
         home.mkdir()
-        (home / ".venv").mkdir()
         pyz = home / "MyRecord-server.pyz"
         pyz.write_bytes(b"PK")
         out = io.StringIO()
@@ -97,7 +96,6 @@ class ServerMainDeployTests(unittest.TestCase):
         self.assertEqual(0, rc)
         summary = out.getvalue()
         self.assertIn("单文件 zipapp", summary)
-        self.assertIn("旧虚拟环境", summary)
         self.assertIn("ssh.remote_dir", summary)
         self.assertIn("无端口监听", summary)
         unit_text = server_unit.read_text(encoding="utf-8")
@@ -132,7 +130,7 @@ class ServerMainDeployTests(unittest.TestCase):
 class ServerMainApiStatusTests(unittest.TestCase):
     def test_api_status_messages(self):
         self.assertIn("未配置模型", server_main._api_config_status({}))
-        self.assertIn("单一 model 对象", server_main._api_config_status({"models": [{"name": "m1"}]}))
+        self.assertIn("未配置模型", server_main._api_config_status({"models": [{"name": "m1"}]}))
         self.assertIn("api_key 为空", server_main._api_config_status({"model": {"name": "m1", "api_key": ""}}))
         ok = server_main._api_config_status({"model": {"model_id": "deepseek-chat", "api_key": "sk-x"}})
         self.assertIn("deepseek-chat", ok)
@@ -154,14 +152,14 @@ class ServerMainImportAndBackupAndReportTests(unittest.TestCase):
     def test_import_records_copies_valid_dates_only(self):
         src = self.root / "records-import"
         src.mkdir()
-        legacy_content = "# 2024-01-01\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n## 原始记录流\n\n**08:00:** 旧记录\n"
-        (src / "2024-01-01.md").write_text(legacy_content, encoding="utf-8")
+        sample_content = "# 2024-01-01\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n## 原始记录流\n\n**08:00:** 示例记录\n"
+        (src / "2024-01-01.md").write_text(sample_content, encoding="utf-8")
         (src / "notes.md").write_text("不是日记", encoding="utf-8")
 
         with patch("sys.stdout", io.StringIO()):
             rc = server_main.main(["import", "--records", str(src)])
         self.assertEqual(0, rc)
-        self.assertEqual(legacy_content, (self.data_dir / "Records" / "2024-01-01.md").read_text(encoding="utf-8"))
+        self.assertEqual(sample_content, (self.data_dir / "Records" / "2024-01-01.md").read_text(encoding="utf-8"))
         self.assertFalse((self.data_dir / "Records" / "notes.md").exists())
         with patch("sys.stderr", io.StringIO()):
             self.assertEqual(2, server_main.main(["import", "--records", str(self.root / "nope")]))

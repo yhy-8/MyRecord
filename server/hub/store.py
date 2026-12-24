@@ -1,11 +1,12 @@
 """服务端权威存储：`Records/` 的唯一写入者（整日 CRDT 状态合并 + 每日总结写入）。
 
-- 无内存副本、无 `state.json`：每次读写均直接以磁盘上的 `Records/<今天>.md` 为唯一事实源；
-- `sync_today(device_id, date, entries, deletes)` 在**单次跨进程 `.journal.lock`** 下完成
-  整日集合并集（CRDT：**墓碑永远胜过条目**，同 id 保留文件已有内容，被删正文入 `trash.md`），
+- 每次读写均直接以磁盘上的 `Records/<今天>.md` 为唯一事实源（无内存副本）；
+- 毫秒时间戳 `ts` 即条目的唯一标识；
+- `sync_today(device_id, date, entries, deletes)` 在单次跨进程 `.journal.lock` 下完成
+  整日集合并集（CRDT：墓碑永远胜过条目，同 `ts` 保留文件已有内容，被删正文入 `trash.md`），
   只读盘一次、仅在有变更时原子写盘一次；
 - `update_summary(date, summary_text, expected_content_hash=...)` 共用同一把 `.journal.lock`，
-  由 AI 写入 `<summary>` 区域，确保同步写与 AI 写绝不并发冲突。
+  由 AI 写入 `<summary>` 区域，确保同步写与 AI 写互斥。
 """
 
 import contextlib
@@ -31,6 +32,8 @@ def today_utc8() -> str:
 
 
 def _as_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -82,68 +85,65 @@ class Store:
         finally:
             lock.release()
 
-    def _read_blocks(self, today: str) -> tuple[str, list[tuple[int, str, str]]]:
+    def _read_blocks(self, today: str) -> tuple[str, list[tuple[int, str]]]:
         content = self._read_day(today)
         if content.strip():
-            return render.split_day_blocks(content, today)
+            return render.split_day_blocks(content)
         return render.day_header(today), []
 
     @staticmethod
-    def _write_blocks(path: Path, header: str, blocks: list[tuple[int, str, str]]) -> None:
-        ordered = sorted(blocks, key=lambda item: (item[0], item[1]))
-        atomic_write(path, header + "".join(block[2] for block in ordered))
+    def _write_blocks(path: Path, header: str, blocks: list[tuple[int, str]]) -> None:
+        ordered = sorted(blocks, key=lambda item: item[0])
+        atomic_write(path, header + "".join(block[1] for block in ordered))
 
     def _append_trash(self, bodies: list[dict]) -> None:
-        """把若干被删正文并入单文件垃圾桶 ``Records/trash.md``（按时间戳排序、按 id 去重）。"""
+        """把若干被删正文并入单文件垃圾桶 ``Records/trash.md``（按 `ts` 排序并去重）。"""
         path = self.records_dir / "trash.md"
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             content = ""
-        _header, blocks = render.split_day_blocks(content, "")
-        existing = []
-        for _ts, block_id, block_text in blocks:
-            if not render.is_entry_block(block_text):
-                continue
-            key = int(block_id) if block_id.isdigit() else 0
-            existing.append((key, block_id, block_text.strip("\n")))
-        ids = {block_id for _key, block_id, _text in existing}
+        _header, blocks = render.split_day_blocks(content)
+        existing: dict[int, str] = {}
+        for ts, block_text in blocks:
+            if render.is_entry_block(block_text):
+                existing.setdefault(ts, block_text.strip("\n"))
         for body in bodies:
-            entry_id = body.get("entry_id")
-            if not entry_id or entry_id in ids:
+            ts = _as_int(body.get("ts"))
+            if ts <= 0 or ts in existing:
                 continue
-            key = int(entry_id) if str(entry_id).isdigit() else 0
-            existing.append((key, entry_id, render.entry_block(body).strip("\n")))
-            ids.add(entry_id)
-        existing.sort(key=lambda item: (item[0], item[1]))
+            existing[ts] = render.entry_block(body).strip("\n")
         self.records_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write(path, "".join(text + "\n" for _key, _block_id, text in existing))
+        atomic_write(
+            path,
+            "".join(text + "\n" for _ts, text in sorted(existing.items())),
+        )
 
-    def _warn_if_conflict(self, entry_id: str, entry: dict, blocks: list, today: str) -> None:
-        for _ts, block_id, block_text in blocks:
-            if block_id != entry_id or not render.is_entry_block(block_text):
+    def _warn_if_conflict(
+        self, ts: int, entry: dict, blocks: list[tuple[int, str]], today: str
+    ) -> None:
+        for block_ts, block_text in blocks:
+            if block_ts != ts or not render.is_entry_block(block_text):
                 continue
             existing = render.parse_entry_block(block_text, today)
             if existing is None:
                 return
-            if existing.get("text") != (entry.get("text") or "").strip() or existing.get(
-                "tag"
-            ) != (entry.get("tag") or "").strip():
-                logger.warning("entry_id_conflict entry_id=%s action=keep_file", entry_id)
+            if existing.get("text") != (entry.get("text") or "").strip():
+                logger.warning("entry_ts_conflict ts=%d action=keep_file", ts)
             return
 
     @staticmethod
-    def _state_from_blocks(blocks: list[tuple[int, str, str]], today: str) -> dict:
+    def _state_from_blocks(blocks: list[tuple[int, str]], today: str) -> dict:
         entries: list[dict] = []
         tombstones: list[dict] = []
-        for sort_ts, entry_id, block_text in blocks:
+        for ts, block_text in blocks:
             parsed = render.parse_entry_block(block_text, today)
             if parsed is not None:
                 entries.append(parsed)
             else:
-                tombstones.append({"entry_id": entry_id, "date": today, "entry_ts": sort_ts})
-        entries.sort(key=lambda e: (_as_int(e.get("ts")), e["entry_id"]))
-        tombstones.sort(key=lambda t: (_as_int(t.get("entry_ts")), t["entry_id"]))
+                tombstones.append({"ts": ts, "date": today})
+        entries.sort(key=lambda e: e["ts"])
+        tombstones.sort(key=lambda t: t["ts"])
         return {"entries": entries, "tombstones": tombstones}
 
     # ---------- 唯一整日 CRDT 状态同步 ----------
@@ -159,81 +159,83 @@ class Store:
         """单次锁内完成“今天”的 CRDT 集合合并，返回 ``(authoritative_state, expired)``。
 
         - 若 ``date`` 或任一条目/删除归属非今天（UTC+8），直接拒绝（``expired=True``），不做写入；
-        - 合并语义：**tombstone 永远胜过 entry**，同 id 保留云端已有正文；
+        - 合并语义：tombstone 永远胜过 entry，同 `ts` 保留云端已有正文；
         - 仅在磁盘内容确实变化时原子写盘，幂等重推零磁盘 I/O。
         """
         today = today_utc8()
         if date and date != today:
             return {"entries": [], "tombstones": []}, True
 
-        incoming_entries = [e for e in (entries or []) if isinstance(e, dict) and e.get("entry_id")]
-        incoming_deletes = [d for d in (deletes or []) if isinstance(d, dict) and d.get("entry_id")]
+        incoming_entries = [
+            e for e in (entries or []) if isinstance(e, dict) and _as_int(e.get("ts")) > 0
+        ]
+        incoming_deletes = [
+            d for d in (deletes or []) if isinstance(d, dict) and _as_int(d.get("ts")) > 0
+        ]
 
         for entry in incoming_entries:
             if _normalized_date(entry.get("date"), _as_int(entry.get("ts"))) != today:
                 return {"entries": [], "tombstones": []}, True
         for item in incoming_deletes:
             body = item.get("entry") if isinstance(item.get("entry"), dict) else {}
-            d_date = _normalized_date(item.get("date") or body.get("date"), _as_int(body.get("ts")))
+            d_ts = _as_int(item.get("ts"))
+            d_date = _normalized_date(item.get("date") or body.get("date"), d_ts)
             if d_date != today:
                 return {"entries": [], "tombstones": []}, True
 
         with self._journal_locked():
             header, blocks = self._read_blocks(today)
-            entry_ids = {bid for _ts, bid, text in blocks if render.is_entry_block(text)}
-            tomb_ids = {bid for _ts, bid, text in blocks if not render.is_entry_block(text)}
-            incoming_delete_ids = {str(d["entry_id"]) for d in incoming_deletes}
+            entry_ts_set = {ts for ts, text in blocks if render.is_entry_block(text)}
+            tomb_ts_set = {ts for ts, text in blocks if not render.is_entry_block(text)}
+            incoming_delete_ts = {_as_int(d.get("ts")) for d in incoming_deletes}
             changed = False
             trash_bodies: list[dict] = []
 
-            # 1) 先并入新增条目（已在云端或本次即将删除的 id 不再写回，确保墓碑永远胜出）
+            # 1) 并入新增条目（跳过已墓碑或本次同时要求删除的 ts，确保墓碑胜出）
             for entry in incoming_entries:
-                entry_id = str(entry["entry_id"])
-                if entry_id in tomb_ids or entry_id in incoming_delete_ids:
+                ts = _as_int(entry.get("ts"))
+                if ts in tomb_ts_set or ts in incoming_delete_ts:
                     continue
-                if entry_id in entry_ids:
-                    self._warn_if_conflict(entry_id, entry, blocks, today)
+                if ts in entry_ts_set:
+                    self._warn_if_conflict(ts, entry, blocks, today)
                     continue
                 record = {
-                    "entry_id": entry_id,
+                    "ts": ts,
                     "device_id": str(entry.get("device_id") or device_id).strip(),
                     "date": today,
-                    "ts": _as_int(entry.get("ts")),
-                    "tag": entry.get("tag", ""),
                     "text": entry.get("text", ""),
                 }
-                blocks.append((record["ts"], entry_id, render.entry_block(record) + "\n"))
-                entry_ids.add(entry_id)
+                blocks.append((ts, render.entry_block(record) + "\n"))
+                entry_ts_set.add(ts)
                 changed = True
 
-            # 2) 再并入删除（写墓碑 + 被删正文入垃圾桶）
+            # 2) 并入删除（写墓碑；仅当存在真实正文时才并入垃圾桶）
             for item in incoming_deletes:
-                entry_id = str(item["entry_id"])
-                if entry_id in tomb_ids:
+                ts = _as_int(item.get("ts"))
+                if ts in tomb_ts_set:
                     continue
                 entry_blocks = [
-                    (ts, text)
-                    for ts, bid, text in blocks
-                    if bid == entry_id and render.is_entry_block(text)
+                    text for b_ts, text in blocks if b_ts == ts and render.is_entry_block(text)
                 ]
                 parsed = (
-                    render.parse_entry_block(entry_blocks[0][1], today)
-                    if entry_blocks
-                    else None
+                    render.parse_entry_block(entry_blocks[0], today) if entry_blocks else None
                 )
                 fallback_body = item.get("entry") if isinstance(item.get("entry"), dict) else None
-                body = parsed or fallback_body
-                blocks = [
-                    b for b in blocks if not (b[1] == entry_id and render.is_entry_block(b[2]))
-                ]
-                sort_ts = _as_int((body or {}).get("ts")) or (
-                    entry_blocks[0][0] if entry_blocks else 0
-                )
-                blocks.append((sort_ts, entry_id, render.tombstone_block(entry_id) + "\n"))
-                tomb_ids.add(entry_id)
+                blocks = [b for b in blocks if not (b[0] == ts and render.is_entry_block(b[1]))]
+                blocks.append((ts, render.tombstone_block(ts) + "\n"))
+                tomb_ts_set.add(ts)
                 changed = True
-                if body is not None:
-                    trash_bodies.append(body)
+                if parsed is not None:
+                    trash_bodies.append(parsed)
+                elif fallback_body is not None and str(fallback_body.get("text") or "").strip():
+                    trash_bodies.append(
+                        {
+                            "ts": ts,
+                            "device_id": str(fallback_body.get("device_id") or device_id).strip(),
+                            "date": today,
+                            "text": str(fallback_body.get("text") or "").strip(),
+                        }
+                    )
 
             if changed:
                 self._write_blocks(self._day_path(today), header, blocks)
@@ -279,18 +281,18 @@ class Store:
         today = today_utc8()
         content = self._read_day(today)
         _header, entries, tombstones = render.parse_day(content, today)
-        entries.sort(key=lambda e: (_as_int(e.get("ts")), e["entry_id"]))
-        tombstones.sort(key=lambda t: (_as_int(t.get("entry_ts")), t["entry_id"]))
+        entries.sort(key=lambda e: e["ts"])
+        tombstones.sort(key=lambda t: t["ts"])
         return {"entries": entries, "tombstones": tombstones}
 
     def today_file_counts(self) -> tuple[int, int]:
         content = self._read_day(today_utc8())
         entry_re = re.compile(
-            r"^" + re.escape(render.ENTRY_MARKER_PREFIX) + r"[^>]+ -->",
+            r"^" + re.escape(render.ENTRY_MARKER_PREFIX) + r"\d+ -->",
             re.MULTILINE,
         )
         tomb_re = re.compile(
-            r"^" + re.escape(render.TOMBSTONE_MARKER_PREFIX) + r"[^>]+ -->",
+            r"^" + re.escape(render.TOMBSTONE_MARKER_PREFIX) + r"\d+ -->",
             re.MULTILINE,
         )
         return len(entry_re.findall(content)), len(tomb_re.findall(content))

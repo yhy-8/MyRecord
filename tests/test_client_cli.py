@@ -32,11 +32,9 @@ class ClientCLIUnconfiguredOfflineTests(unittest.TestCase):
         records = root / "Records"  # 故意不预创建
         today = cli_app.today_utc8()
         entry = {
-            "entry_id": "e-fresh-1",
+            "ts": 1717200000123,
             "device_id": "desk-01",
             "date": today,
-            "ts": 5,
-            "tag": "",
             "text": "首次本地记录",
         }
         with patch.object(
@@ -62,7 +60,7 @@ class ClientCLIUnconfiguredOfflineTests(unittest.TestCase):
 
             day = (records / f"{today}.md").read_text(encoding="utf-8")
             self.assertIn("首次本地记录", day)
-            self.assertIn("e-fresh-1", day)
+            self.assertIn("myrecord-time:1717200000123", day)
             self.assertFalse((root / "outbox.json").exists())
             self.assertFalse((root / "state.json").exists())
 
@@ -70,21 +68,45 @@ class ClientCLIUnconfiguredOfflineTests(unittest.TestCase):
 class ClientCLIPlainInputTests(unittest.TestCase):
     def test_plain_input_builds_entry_and_writes_and_enqueues(self):
         with patch.object(cli_app, "journal") as journal, patch.object(
-            client_identity, "make_entry_id"
-        ) as make_entry_id, patch.object(client_identity, "device_name") as device_name:
-            make_entry_id.return_value = "e2e-a-1"
-            device_name.return_value = "e2e-a"
+            client_identity, "device_name", return_value="e2e-a"
+        ):
             journal.append_record = Mock()
 
             client = Mock()
             cli_app._write_record(client, "普通记录")
 
             entry = journal.append_record.call_args.args[0]
-            self.assertEqual("e2e-a-1", entry["entry_id"])
+            self.assertIsInstance(entry["ts"], int)
+            self.assertGreaterEqual(entry["ts"], 10_000_000_000)
+            self.assertNotIn("entry_id", entry)
+            self.assertNotIn("tag", entry)
             self.assertEqual("e2e-a", entry["device_id"])
             self.assertEqual("普通记录", entry["text"])
-            self.assertGreaterEqual(entry["ts"], 10_000_000_000)
             client.notify_local_change.assert_called_once_with()
+
+    def test_consecutive_same_millisecond_writes_get_monotonic_unique_ts(self):
+        fixed_now = datetime.datetime(2026, 7, 14, 12, 0, 0, tzinfo=cli_app._UTC8)
+        fixed_ts = int(fixed_now.timestamp() * 1000)
+
+        class _FrozenDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now
+
+        written = []
+        with patch.object(cli_app, "_last_ts_ms", 0), patch.object(
+            cli_app.datetime, "datetime", _FrozenDateTime
+        ), patch.object(cli_app, "journal") as journal, patch.object(
+            client_identity, "device_name", return_value="e2e-a"
+        ):
+            journal.append_record.side_effect = written.append
+            client = Mock()
+            cli_app._write_record(client, "第一行")
+            cli_app._write_record(client, "第二行")
+            cli_app._write_record(client, "第三行")
+
+        self.assertEqual([fixed_ts, fixed_ts + 1, fixed_ts + 2], [e["ts"] for e in written])
+        self.assertEqual(["第一行", "第二行", "第三行"], [e["text"] for e in written])
 
 
 class ClientCLICommandRoutingTests(unittest.TestCase):
@@ -96,9 +118,8 @@ class ClientCLICommandRoutingTests(unittest.TestCase):
         ) as show_day, patch.object(cli_app, "threading"):
             journal.append_record = Mock()
             journal.latest_local_entry.return_value = {
-                "entry_id": "e-1",
+                "ts": 1717200000100,
                 "date": cli_app.today_utc8(),
-                "ts": 100,
                 "text": "x",
             }
             journal.delete_record.return_value = True
@@ -184,7 +205,7 @@ class ClientCLIRenderAndDateTests(unittest.TestCase):
         text = (
             "# 2026-08-16\n\n<summary>\n今日总结\n</summary>\n\n"
             "---\n## 原始记录流\n\n"
-            "<!-- myrecord-time:e1 -->\n<!-- myrecord-device:MK8 -->\n"
+            "<!-- myrecord-time:1717200000100 -->\n<!-- myrecord-device:MK8 -->\n"
             "**20:33 [MK8]:** 今天去了公园。\n"
         )
         rendered = cli_app._render_day_markdown(text)

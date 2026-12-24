@@ -126,13 +126,11 @@ class ClientSyncE2ETestBase(unittest.TestCase):
         for p in patches:
             p.stop()
 
-    def _entry(self, device, seq, ts, text, date=_TODAY):
+    def _entry(self, device, ts, text, date=_TODAY):
         return {
-            "entry_id": f"{device}-{seq}",
+            "ts": ts,
             "device_id": device,
             "date": date,
-            "ts": ts,
-            "tag": "",
             "text": text,
         }
 
@@ -143,7 +141,7 @@ class CRDTSyncAndFanoutTests(ClientSyncE2ETestBase):
         root_b = _tmp_dir("cli-b-")
         client_a, pa = self._new_client(self.device_a, root_a)
         try:
-            journal.append_record(self._entry(self.device_a, 1, 1717200000, "来自设备A"))
+            journal.append_record(self._entry(self.device_a, 1717200000001, "来自设备A"))
             client_a.sync_today()
             self.assertFalse((root_a / "outbox.json").exists())
             self.assertFalse((root_a / "state.json").exists())
@@ -155,18 +153,18 @@ class CRDTSyncAndFanoutTests(ClientSyncE2ETestBase):
             client_b.sync_today()
             content = (root_b / "Records" / f"{_TODAY}.md").read_text(encoding="utf-8")
             self.assertIn("来自设备A", content)
-            self.assertIn(f"{self.device_a}-1", content)
+            self.assertIn("myrecord-time:1717200000001", content)
         finally:
             self._stop(pb, client_b)
 
     def test_offline_write_then_offline_delete_syncs_tombstone_and_trash(self):
         root_a = _tmp_dir("cli-offdel-")
-        entry = self._entry(self.device_a, 7, 1717200050, "离线建后又删")
+        entry = self._entry(self.device_a, 1717200050007, "离线建后又删")
         offline, po = self._new_client(self.device_a, root_a, online=False)
         try:
             journal.append_record(entry)
             latest = journal.latest_local_entry(_TODAY)
-            self.assertEqual(entry["entry_id"], latest["entry_id"])
+            self.assertEqual(entry["ts"], latest["ts"])
             self.assertTrue(journal.delete_record(latest))
             offline.notify_local_change()
         finally:
@@ -177,17 +175,17 @@ class CRDTSyncAndFanoutTests(ClientSyncE2ETestBase):
             online.full_sync()
             state = self.store.today_state()
             self.assertEqual([], state["entries"])
-            self.assertEqual([entry["entry_id"]], [t["entry_id"] for t in state["tombstones"]])
+            self.assertEqual([entry["ts"]], [t["ts"] for t in state["tombstones"]])
             trash = (self.store.records_dir / "trash.md").read_text(encoding="utf-8")
             self.assertIn("离线建后又删", trash)
         finally:
             self._stop(pa, online)
 
     def test_tombstone_wins_over_stale_offline_device_entry(self):
-        """A 删掉已同步条目后，持有旧副本的离线设备 B 上线同步时不得复活，且自动删除本地正文。"""
+        """A 删掉已同步条目后，持有本地副本的离线设备 B 上线同步时不得复活，且自动删除本地正文。"""
         root_a = _tmp_dir("cli-a-")
         root_b = _tmp_dir("cli-b-")
-        entry = self._entry(self.device_a, 1, 1717200060, "将被删除")
+        entry = self._entry(self.device_a, 1717200060001, "将被删除")
 
         client_a, pa = self._new_client(self.device_a, root_a)
         try:
@@ -234,7 +232,7 @@ class MultiClientConsistencyAndReportsTest(ClientSyncE2ETestBase):
         ca_off, pa = self._new_client(self.device_a, root_a, online=False)
         try:
             journal.append_record(
-                {"entry_id": "1717200120", "device_id": self.device_a, "date": _TODAY, "ts": 1717200120, "tag": "", "text": "A-晚"}
+                {"ts": 1717200120000, "device_id": self.device_a, "date": _TODAY, "text": "A-晚"}
             )
         finally:
             self._stop(pa, ca_off)
@@ -242,7 +240,7 @@ class MultiClientConsistencyAndReportsTest(ClientSyncE2ETestBase):
         cb_off, pb = self._new_client(self.device_b, root_b, online=False)
         try:
             journal.append_record(
-                {"entry_id": "1717200000", "device_id": self.device_b, "date": _TODAY, "ts": 1717200000, "tag": "", "text": "B-早"}
+                {"ts": 1717200000000, "device_id": self.device_b, "date": _TODAY, "text": "B-早"}
             )
         finally:
             self._stop(pb, cb_off)
@@ -268,7 +266,7 @@ class MultiClientConsistencyAndReportsTest(ClientSyncE2ETestBase):
         (weekly / "2024-05-27_to_2024-06-02.md").write_text("# 周报内容\n", encoding="utf-8")
         self.store.sync_today(
             "MK8",
-            entries=[{"entry_id": "r1", "date": _TODAY, "ts": 1717200000, "tag": "", "text": "云端内容"}],
+            entries=[{"ts": 1717200000000, "date": _TODAY, "text": "云端内容"}],
         )
         root = _tmp_dir("cli-full-")
         client, pat = self._new_client(self.device_a, root)

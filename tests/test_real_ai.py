@@ -61,10 +61,6 @@ def _seed_week_records(diary_dir: Path, start: datetime.date, end: datetime.date
 
     idx = {"n": 0}
 
-    def eid(ts):
-        idx["n"] += 1
-        return str(ts + idx["n"])
-
     scripts = [
         ("09:00", "早上整理了本周的项目计划，明确了三个重点任务。"),
         ("20:30", "晚上阅读了《系统设计》第 3 章，记录了一些心得。"),
@@ -85,9 +81,10 @@ def _seed_week_records(diary_dir: Path, start: datetime.date, end: datetime.date
             "",
         ]
         for hhmm, text in scripts:
-            ts = ts_for(date_str, hhmm)
+            idx["n"] += 1
+            ts = ts_for(date_str, hhmm) + idx["n"]
             lines += [
-                f"<!-- myrecord-time:{eid(ts)} -->",
+                f"<!-- myrecord-time:{ts} -->",
                 "<!-- myrecord-device:test-host -->",
                 f"**{hhmm} [test-host]:** {text}",
                 "",

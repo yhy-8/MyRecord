@@ -9,23 +9,27 @@ from server.ai import reports
 from server.ai.ai_client import AIResponse
 
 
-class LegacyReadAndPromptTests(unittest.TestCase):
-    """AI 读取旧格式日记正文时不得把 agentrecord-* 标记混入文本；报告提示词自洽。"""
+class RecordReadAndPromptTests(unittest.TestCase):
+    """AI 读取日记正文时剥离 myrecord-* 隐藏标记；报告提示词自洽。"""
 
-    def test_period_records_ignore_old_markers(self):
-        old = (
-            "# 2024-01-01\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n"
+    def test_period_records_ignore_markers(self):
+        sample = (
+            "# 2026-07-14\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n"
             "## 原始记录流\n\n"
-            "<!-- agentrecord-record -->\n**08:00:** 今天去爬山\n\n"
-            "<!-- agentrecord-record-text -->\n**09:00 [引用]:** 引用了一篇文档\n"
+            "<!-- myrecord-time:1783987200000 -->\n"
+            "<!-- myrecord-device:MK8 -->\n"
+            "**08:00 [MK8]:** 今天去爬山\n\n"
+            "<!-- myrecord-tombstone-time:1783989000000 -->\n\n"
+            "<!-- myrecord-time:1783990800000 -->\n"
+            "**09:00:** 记录了一段想法\n"
         )
-        records = reports.period_records([("2024-01-01", old)])
+        records = reports.period_records([("2026-07-14", sample)])
         self.assertEqual(len(records), 2)
+        self.assertEqual("今天去爬山", records[0]["text"])
+        self.assertEqual("记录了一段想法", records[1]["text"])
         for record in records:
             self.assertNotIn("<!--", record["text"])
-            self.assertNotIn("agentrecord", record["text"])
-        self.assertEqual(records[0]["tag"], "")
-        self.assertEqual(records[1]["tag"], "[引用]")
+            self.assertNotIn("tag", record)
 
     def test_report_prompt_mentions_citation_and_json_references(self):
         prompt = reports._build_report_prompt("weekly", "[20260714]\n1: 内容")

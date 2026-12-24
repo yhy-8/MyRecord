@@ -2,10 +2,10 @@
 
 设计约束：
 - 原始日记是唯一事实源：周报/月报仅读取本周期 `Records/YYYY-MM-DD.md` 原始记录流，
-  绝不读取每日总结或旧报告；
+  绝不读取每日总结或其他报告；
 - 所有 AI 任务（每日总结、周报、月报）统一遵从 `model.reasoning_effort`；
 - 报告单次请求返回纯 JSON（`summary` + `references`），中控做确定性引用校验、
-  生成文末 `## 来源` 表与头部审计元数据，并原子写盘（无多 Agent 外壳、无 AI 审核循环）。
+  生成文末 `## 来源` 表与头部审计元数据，并原子写盘。
 """
 
 import datetime
@@ -44,7 +44,7 @@ REPORT_BUSY_MESSAGE = "另一个分析报告正在生成，请稍后重试。"
 _UTC8 = datetime.timezone(datetime.timedelta(hours=8))
 
 _MARKER_COMMENT_RE = re.compile(
-    r"^[ \t]*<!--\s*(?:myrecord|agentrecord)[^>]*?-->[ \t]*$\n?",
+    r"^[ \t]*<!--\s*myrecord[^>]*?-->[ \t]*$\n?",
     re.MULTILINE,
 )
 _REFERENCE_RE = re.compile(r"^R-\d{8}-\d+(-\d+)?$")
@@ -159,14 +159,7 @@ def period_records(logs: list[tuple[str, str]]) -> list[dict]:
         for match in _format.RECORD_PATTERN.finditer(content):
             if any(s <= match.start() < e for s, e in summary_spans):
                 continue
-            tag = (match.group(2) or "").strip()
-            text = match.group(3).strip()
-            text = re.sub(
-                rf"^{re.escape(_format.ESCAPED_RECORD_MARKER)}\s*$",
-                _format.RECORD_MARKER,
-                text,
-                flags=re.MULTILINE,
-            )
+            text = match.group(2).strip()
             line = content[: match.start()].count("\n") + 1
             records.append(
                 {
@@ -174,7 +167,6 @@ def period_records(logs: list[tuple[str, str]]) -> list[dict]:
                     "date": date,
                     "time": match.group(1),
                     "line": line,
-                    "tag": tag,
                     "text": text,
                 }
             )
@@ -519,7 +511,6 @@ def generate_analysis_report(
         response = call_ai(
             _build_report_prompt(kind, input_text),
             model_config,
-            structured_output=False,
             max_tokens=_REPORT_MAX_TOKENS,
         )
         raw_text, success = response

@@ -29,7 +29,6 @@ class AutomationBase(unittest.TestCase):
                 "name": "mock",
                 "model_id": "mock-id",
                 "api_url": "https://example.test/v1",
-                "json_mode": False,
                 "api_key": "secret",
             },
         }
@@ -104,26 +103,19 @@ class PeriodAndFileStateTests(AutomationBase):
         self.assertEqual("unconfigured", weekly["status"])
         self.assertIn("api_key", weekly["error"])
 
-    def test_purge_empty_placeholder_days_skips_trash_and_real_diaries(self):
-        real = self.records_dir / "2026-07-14.md"
-        real.write_text(
-            "# 2026-07-14\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n"
-            "## 原始记录流\n\n<!-- myrecord-time:100 -->\n**09:00:** 有内容\n",
-            encoding="utf-8",
+    def test_tombstone_only_day_and_period_are_empty_not_missing(self):
+        """仅有墓碑占位、无任何有效记录的日记日与周期应判定为 empty，不触发 AI 生成。"""
+        tomb_only = (
+            "# {date}\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n"
+            "## 原始记录流\n\n<!-- myrecord-tombstone-time:1717200000 -->\n"
         )
-        placeholder = self.records_dir / "2026-07-08.md"
-        placeholder.write_text(
-            "# 2026-07-08\n\n<summary>\n暂无今日总结。\n</summary>\n\n---\n"
-            "## 原始记录流\n\n（当日暂无记录）\n",
-            encoding="utf-8",
-        )
-        trash = self.records_dir / "trash.md"
-        trash.write_text("", encoding="utf-8")
-
-        automation.purge_empty_placeholder_days(records_dir=self.records_dir)
-        self.assertTrue(real.exists())
-        self.assertTrue(trash.exists())
-        self.assertFalse(placeholder.exists())
+        (self.records_dir / "2026-07-14.md").write_text(tomb_only.format(date="2026-07-14"), encoding="utf-8")
+        (self.records_dir / "2026-07-08.md").write_text(tomb_only.format(date="2026-07-08"), encoding="utf-8")
+        snap = self._snapshot()
+        self.assertEqual("empty", snap["tasks"]["daily_summary"]["status"])
+        self.assertEqual("empty", snap["tasks"]["weekly_report"]["status"])
+        with patch.object(automation, "_run_generation", side_effect=AssertionError("无有效记录不应调用 AI")):
+            self._run()
 
 
 class SteppedBackoffAndLifecycleTests(AutomationBase):
