@@ -16,20 +16,15 @@ sudo python3 /home/myrecord/MyRecord-server.pyz deploy   # 写入并启动单个
 
 升级只需覆盖新的 `MyRecord-server.pyz` 并重启 `myrecord-server` 服务即可。
 
-### 方式 2：从源码部署
+### 方式 2：从源码运行与部署
 
-服务端源码目录默认名为 `server`（若重命名须为合法 Python 包名，不含 `-`）。在其上一级目录执行：
-
-```bash
-cp server/config.example.yaml server/config.yaml   # 填入单一 model.api_key
-sudo python3 -m server.main deploy                 # 自建 .venv（仅 pyyaml）+ 启动后台 systemd
-```
-
-前台临时调试（仅跑后台 AI 调度与备份，无网络端口）：
+服务端源码目录默认名为 `server`（若重命名须为合法 Python 包名，不含 `-`），仅需安装唯一依赖 `pyyaml`：
 
 ```bash
 pip install -r server/requirements.txt             # 仅 pyyaml
-python3 -m server run
+cp server/config.example.yaml server/config.yaml   # 填入单一 model.api_key
+python3 -m server run                              # 前台调试
+sudo python3 -m server.main deploy                 # 可选：用当前解释器注册 systemd
 ```
 
 ## 子命令
@@ -42,7 +37,7 @@ stdio                                            SSH 同步会话入口（stdin/
 backup [--dir 备份目录] [--keep 7]               立即用内置 tarfile 打包备份整个 data 目录（默认保留最近 7 份）
 import --records 路径                            整文件导入既有 Records
 report --kind weekly|monthly --date YYYY-MM-DD   手动生成周/月报（同流程，直接覆盖）
-deploy [--user 用户名] [--clean-venv]            一键安装并启动 systemd 后台服务（需 root）
+deploy [--user 用户名]                           一键安装并启动 systemd 后台服务（需 root）
 ```
 
 ## 配置（单一模型 + 固定退避重试）
@@ -57,9 +52,12 @@ deploy [--user 用户名] [--clean-venv]            一键安装并启动 system
 | 文件 | 职责 |
 |---|---|
 | `__main__.py` / `main.py` | 入口与 CLI：`run` / `stdio` / `backup` / `import` / `report` / `deploy` |
-| `config.py` / `config.example.yaml` | 运行根目录自动推导（源码 / zipapp）、数据目录与单模型配置模板 |
-| `hub/stdio.py` | 单线程 SSH stdio JSON-Lines 同步会话（无后台推送线程） |
-| `hub/store.py` | 权威存储：`Records/<今天>.md` 整文件即唯一事实源（无内存缓存、无 `state.json`），跨进程 `.journal.lock` 互斥 |
+| `config.py` / `config.example.yaml` | 服务端唯一配置源（运行根目录推导、数据目录、单一模型校验与诊断） |
+| `hub/stdio.py` | 单线程 SSH stdio JSON-Lines 同步会话（`sync_today` 等 7 个正交操作） |
+| `hub/store.py` | `Records/` 唯一写入者：单锁整日 CRDT 合并（`sync_today`）+ AI 总结写入（`update_summary`） |
 | `hub/render.py` / `hub/atomic_write.py` | 日记格式渲染/解析与原子写 |
 | `hub/backup.py` | 纯 Python 标准库 `tarfile` 内置每周自动备份与手动备份（零外部 shell 脚本） |
-| `ai/` | 云端 AI（单模型配置、标准库 HTTP OpenAI 兼容请求、单次 Report Agent、固定阶梯退避自动化调度、有界日志） |
+| `ai/ai_client.py` | 纯标准库 OpenAI 兼容 HTTP 请求（系统 CA 证书、分离连接/读取超时、错误分类） |
+| `ai/reports.py` | 原始记录流提取、每日总结、单次周/月报生成与引用校验 |
+| `ai/automation.py` | 单循环文件判定调度与固定 24 次阶梯退避（实时推导状态） |
+| `ai/file_lock.py` / `ai/logging_config.py` | 跨进程文件锁与有界滚动日志 |

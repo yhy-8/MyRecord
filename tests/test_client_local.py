@@ -167,12 +167,11 @@ class ClientZipappPathTests(unittest.TestCase):
             fake_loader = _FakeZipImporter(str(pyz))
             with patch.dict(client_config.__dict__, {"__loader__": fake_loader}):
                 self.assertEqual(pyz.resolve().parent / "config.yaml", client_config.config_path())
-                self.assertEqual(pyz.resolve().parent / "outbox.json", client_sync._outbox_path())
-            self.assertFalse(hasattr(client_sync, "_state_path"))
-            self.assertFalse(hasattr(client_sync, "_read_state"))
-            self.assertFalse(hasattr(client_sync, "_save_state"))
-            self.assertFalse(hasattr(client_sync.SyncClient, "flush_pending_loop"))
-            self.assertFalse(hasattr(client_sync.SyncClient, "pull"))
+            # 客户端不再维护任何 state.json / outbox.json 辅助状态文件
+            for removed in ("_state_path", "_outbox_path", "_load_outbox", "_save_outbox"):
+                self.assertFalse(hasattr(client_sync, removed))
+            for removed in ("enqueue", "enqueue_delete", "send_pending", "push_new"):
+                self.assertFalse(hasattr(client_sync.SyncClient, removed))
 
 
 class ClientMainTests(unittest.TestCase):

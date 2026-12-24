@@ -9,7 +9,7 @@ Log/
 # 服务端运行时数据空间（Records、Trash、报告、日志）。
 server/data/
 
-# 客户端离线待推送队列（运行时生成）。
+# 历史旧版遗留文件（新版客户端不再生成）
 client/outbox.json
 client/state.json
 

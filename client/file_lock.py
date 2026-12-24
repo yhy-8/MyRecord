@@ -1,7 +1,7 @@
 """客户端文件互斥锁：进程内线程锁（全平台生效）+ POSIX 跨进程 flock。
 
-客户端主输入线程与后台同步线程在同一进程内并发访问 `outbox.json`
-与 `Records/<今天>.md`。按规范路径维护进程内 `threading.RLock`，确保 Windows 与
+客户端主输入线程与后台同步线程在同一进程内并发访问 `Records/<今天>.md`
+与 `Records/trash.md`。按规范路径维护进程内 `threading.RLock`，确保 Windows 与
 POSIX 均不存在多线程读写竞态；在 POSIX 平台额外叠加 `fcntl.flock` 保护多实例。
 """
 

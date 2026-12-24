@@ -274,7 +274,7 @@ def _handle_delete(client: SyncClient) -> None:
     if not journal.delete_record(entry):
         console.print("[yellow][!][/yellow] 删除失败（本地未找到该条）。")
         return
-    client.enqueue_delete(entry)
+    client.notify_local_change()
     console.print(
         f"[cyan][*][/cyan] 已删除本地最新一条（{entry['entry_id']}），"
         "正文移入垃圾桶，联网后自动同步。"
@@ -282,21 +282,19 @@ def _handle_delete(client: SyncClient) -> None:
 
 
 def _write_record(client: SyncClient, text: str) -> None:
-    """本地优先写入：始终先落盘，再非阻塞入队由后台线程推送。"""
-    ts_ms = int(datetime.datetime.now().timestamp() * 1000)
+    """本地优先写入：始终先落盘，再非阻塞唤醒后台线程同步。"""
+    now = datetime.datetime.now(tz=_UTC8)
+    ts_ms = int(now.timestamp() * 1000)
     entry = {
         "entry_id": identity.make_entry_id(ts_ms),
         "device_id": identity.device_name(),
-        "date": datetime.datetime.fromtimestamp(ts_ms / 1000, tz=_UTC8).date().isoformat(),
+        "date": now.date().isoformat(),
         "ts": ts_ms,
         "tag": "",
         "text": text,
     }
-    if entry["date"] != today_utc8():
-        Console().print(f"[yellow][!][/yellow] 已过期（{entry['date']}），丢弃，不计入今天。")
-        return
     journal.append_record(entry)
-    client.enqueue(entry)
+    client.notify_local_change()
 
 
 def _report_startup_status(client: SyncClient, status: dict) -> None:

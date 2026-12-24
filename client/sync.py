@@ -1,12 +1,13 @@
-"""客户端同步：基于单条常驻 SSH stdio 管道（同步一问一答 JSON-Lines）的自动对账与离线队列。
+"""客户端同步：基于单条常驻 SSH stdio 管道的整日 CRDT 状态同步（无 outbox.json / state.json）。
 
 同步模型：
-- 客户端只维护**一条常驻 SSH 子进程**，按同步“一问一答”收发 JSON-Lines（无异步多路复用、
-  无服务端推送事件线程，兼容 Windows / Linux / macOS / Termux）。
-- 认证与加密完全交给 OpenSSH：支持 ``mode: "config"``（复用本地 ``~/.ssh/config``）与
-  ``mode: "direct"``（显式 host/port/user/identity，强制 ``-F none``）两种独立模式。
-- 记录写入与离线 ``/d`` 删除只做本地立即落盘 + 非阻塞入队（``enqueue`` / ``enqueue_delete``），
-  由唯一后台线程（``background_sync_loop``）负责离线重连完整对账与队列冲刷；在线空闲时零流量。
+- 客户端只维护**一条常驻 SSH 子进程**，按同步“一问一答”收发 JSON-Lines；
+- 认证与加密完全交给 OpenSSH：支持 ``mode: "config"``（复用 `~/.ssh/config`）与
+  ``mode: "direct"``（显式 host/port/user/identity，强制 `-F none`）两种独立模式；
+- **零额外状态文件**：本地 `Records/<今天>.md`（与 `trash.md`）就是全部本地状态。
+  写入或离线 `/d` 落盘后只需调用 `notify_local_change()`，唯一后台线程把今天整日集合
+  发往服务端做 CRDT 并集（墓碑永远胜过条目）再合并回本地；在线空闲时零流量，离线重连
+  自动完整对账；跨零点未同步的旧内容次日由历史日哈希对账自动以云端覆盖作废。
 """
 
 import collections
@@ -22,7 +23,6 @@ from pathlib import Path
 
 from . import config, identity, journal
 from .atomic_write import atomic_write
-from .file_lock import file_lock
 
 
 logger = logging.getLogger(__name__)
@@ -45,40 +45,6 @@ class _ConnectionBrokenError(SyncError):
     """内部标记：已有 SSH 管道意外断开/EOF（区别于超时或协议错误）。"""
 
 
-def _outbox_path() -> Path:
-    return config.config_path().parent / "outbox.json"
-
-
-def _save_outbox(entries: list[dict], deletes: list[dict] | None = None) -> None:
-    atomic_write(
-        _outbox_path(),
-        json.dumps({"entries": entries, "deletes": deletes or []}, ensure_ascii=False),
-    )
-
-
-def _load_outbox() -> list[dict]:
-    path = _outbox_path()
-    if not path.exists():
-        return []
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        return list(value.get("entries", [])) if isinstance(value, dict) else []
-    except (OSError, ValueError, TypeError):
-        return []
-
-
-def _load_deletes() -> list[dict]:
-    """离线待推送的删除（tombstone + 被删正文）。"""
-    path = _outbox_path()
-    if not path.exists():
-        return []
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        return list(value.get("deletes", [])) if isinstance(value, dict) else []
-    except (OSError, ValueError, TypeError):
-        return []
-
-
 # ---------- SSH 命令构造与错误分类 ----------
 
 
@@ -98,7 +64,7 @@ def _validate_ssh_token(value: str, label: str, *, forbid_at: bool = False) -> s
 def build_remote_command(remote_dir: str) -> str:
     """构造在远端执行的 POSIX sh 命令：定位服务端并启动 ``stdio`` 子命令。
 
-    按以下顺序自动匹配（零额外配置，同时兼容单文件 zipapp 与源码目录）：
+    按以下顺序自动匹配（同时兼容单文件 zipapp 与源码目录）：
     1. ``remote_dir`` 直接指向单文件 ``MyRecord-server.pyz``；
     2. ``remote_dir`` 目录内包含 ``MyRecord-server.pyz``（推荐单文件部署，无目录名限制、无需 `.venv`）；
     3. 源码服务目录（含 ``main.py``，或指向包含 ``server/main.py`` 的父目录）。
@@ -129,12 +95,7 @@ def build_remote_command(remote_dir: str) -> str:
 
 
 def build_ssh_command(ssh_cfg: dict) -> tuple[list[str], str, str]:
-    """按客户端 SSH 配置生成 ``(argv, display_target, manual_ssh_hint)``。
-
-    严格区分两种模式：
-    - ``config``：复用本地 ``~/.ssh/config``，只使用 ``ssh.config.host``。
-    - ``direct``：加 ``-F none`` 跳过 ``~/.ssh/config``，使用 ``ssh.direct`` 中的标准参数。
-    """
+    """按客户端 SSH 配置生成 ``(argv, display_target, manual_ssh_hint)``。"""
     if not isinstance(ssh_cfg, dict):
         raise ConfigError("缺少 client.ssh 配置")
     mode = str(ssh_cfg.get("mode") or "config").strip().lower()
@@ -196,7 +157,9 @@ def build_ssh_command(ssh_cfg: dict) -> tuple[list[str], str, str]:
         if port is not None and port != 22:
             hint_parts += ["-p", str(port)]
         if identity_raw:
-            quoted_id = f'"{identity_raw}"' if any(c.isspace() for c in identity_raw) else identity_raw
+            quoted_id = (
+                f'"{identity_raw}"' if any(c.isspace() for c in identity_raw) else identity_raw
+            )
             hint_parts += ["-i", quoted_id]
         hint_parts.append(target)
         return argv, display, " ".join(hint_parts)
@@ -237,7 +200,6 @@ class SSHTransport:
     """维护单条常驻 SSH 子进程，以单锁串行“写一行 JSON → 读一行 JSON”交互。"""
 
     def __init__(self, command_provider):
-        """``command_provider`` 返回 ``(argv, display_target, manual_hint)``。"""
         self._command_provider = command_provider
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
@@ -350,7 +312,6 @@ class SSHTransport:
         )
         self._stderr_thread.start()
 
-        # 等待服务端握手帧 `{"event": "ready"}`，忽略远端 shell 启动脚本可能输出的非 JSON 杂讯。
         deadline = time.monotonic() + timeout
         skipped = 0
         while True:
@@ -439,7 +400,6 @@ class SSHTransport:
             try:
                 return self._roundtrip_locked(proc, req_id, line, timeout)
             except (BrokenPipeError, OSError, _ConnectionBrokenError):
-                # 仅对复用旧连接时的管道断连/EOF 自动重建重试一次；超时与协议错误直接返回。
                 if not was_connected:
                     self._close_locked()
                     raise
@@ -456,22 +416,18 @@ class SSHTransport:
             self._close_locked()
 
 
-# ---------- 同步客户端 ----------
+# ---------- 同步客户端（整日 CRDT 状态同步，无 outbox.json） ----------
 
 
 class SyncClient:
     def __init__(self, *, command_provider=None, transport: SSHTransport | None = None):
-        """构造同步客户端。
-
-        默认按 ``client/config.yaml`` 的 ``client.ssh`` 组装本机 ``ssh`` 命令；
-        测试可传入自定义 ``command_provider``。
-        """
         self._command_provider = command_provider or self._default_command_provider
         self._transport = transport or SSHTransport(self._command_provider)
-        # 入队信号：输入线程 enqueue / enqueue_delete 后唤醒后台线程，输入线程绝不做网络 I/O。
-        self._outbox_event = threading.Event()
-        # 串行化 full_sync 与 send_pending，避免并发重复冲刷。
         self._sync_lock = threading.Lock()
+        self._gen_lock = threading.Lock()
+        self._local_gen = 0
+        self._synced_gen = 0
+        self._dirty_event = threading.Event()
 
     @staticmethod
     def _default_command_provider() -> tuple[list[str], str, str]:
@@ -518,7 +474,6 @@ class SyncClient:
         *,
         timeout: float = _DEFAULT_REQUEST_TIMEOUT,
     ) -> dict:
-        """返回完整响应帧（供 push 处理 422 过期拒绝）。"""
         return self._transport.request(
             op, payload, device=identity.device_name(), timeout=timeout
         )
@@ -552,80 +507,67 @@ class SyncClient:
                 "error": str(error),
             }
 
-    # ---------- 对账应用 ----------
+    # ---------- 本地变更信号 & 整日 CRDT 状态同步 ----------
 
-    def _apply_delta(self, delta: dict) -> None:
-        entries = delta.get("entries", []) or []
-        tombstones = delta.get("tombstones", []) or []
-        journal.apply_delta(entries, tombstones)
+    def notify_local_change(self) -> None:
+        """本地日记写入或 `/d` 删除落盘后调用，非阻塞唤醒后台线程同步今天。"""
+        with self._gen_lock:
+            self._local_gen += 1
+        self._dirty_event.set()
 
-    # ---------- push / 离线队列（含离线删除） ----------
+    def _is_dirty(self) -> bool:
+        with self._gen_lock:
+            return self._local_gen != self._synced_gen
 
-    def _store_in_outbox(self, entry: dict) -> None:
-        """把条目写入离线队列（本地、快速，不做任何网络 I/O）。"""
-        with file_lock(_outbox_path()):
-            outbox = _load_outbox()
-            deletes = _load_deletes()
-            if entry.get("date") == journal.today_utc8():
-                if not any(e.get("entry_id") == entry["entry_id"] for e in outbox):
-                    outbox.append(entry)
-            else:
-                logger.warning(
-                    "push_new_expired skip entry_id=%s date=%s",
-                    entry.get("entry_id"),
-                    entry.get("date"),
-                )
-            _save_outbox(outbox, deletes)
+    def _current_gen(self) -> int:
+        with self._gen_lock:
+            return self._local_gen
 
-    def _store_delete_in_outbox(self, delete: dict) -> None:
-        """把一条离线删除（墓碑 + 被删正文）写入离线队列（仅今天，不做网络 I/O）。
+    def _mark_synced(self, gen: int) -> None:
+        with self._gen_lock:
+            if gen > self._synced_gen:
+                self._synced_gen = gen
 
-        若该条仍滞留在本地待推 ``entries`` 中，同时将其从 ``entries`` 移除，仅推送删除
-        （服务端 ``apply_deletes`` 会据此写墓碑并把正文送入垃圾桶）。
-        """
-        with file_lock(_outbox_path()):
-            outbox = _load_outbox()
-            deletes = _load_deletes()
-            if delete.get("date") == journal.today_utc8():
-                entry_id = delete["entry_id"]
-                outbox = [e for e in outbox if e.get("entry_id") != entry_id]
-                if not any(d.get("entry_id") == entry_id for d in deletes):
-                    deletes.append(delete)
-            else:
-                logger.warning(
-                    "delete_expired skip entry_id=%s date=%s",
-                    delete.get("entry_id"),
-                    delete.get("date"),
-                )
-            _save_outbox(outbox, deletes)
-
-    def enqueue_delete(self, entry: dict) -> None:
-        """本地入队一条删除并唤醒后台同步线程（**离线可用、不阻塞**）。"""
-        self._store_delete_in_outbox(
-            {
-                "entry_id": entry["entry_id"],
-                "date": entry.get("date", ""),
-                "entry": entry,
-            }
+    def sync_today(self) -> dict:
+        """把本地 `Records/<今天>.md`（含墓碑与被删正文）发往服务端做 CRDT 集合合并并回合本地。"""
+        today = journal.today_utc8()
+        entries, deletes = journal.today_local_state(today)
+        resp = self._call_raw(
+            "sync_today",
+            {"date": today, "entries": entries, "deletes": deletes},
         )
-        self._outbox_event.set()
+        if not resp.get("ok"):
+            code = resp.get("code")
+            if code == 422:
+                raise SyncError("同步日期已跨天，将转入完整对账")
+            err = resp.get("error") or (f"服务端返回 {code}" if code else "请求失败")
+            raise SyncError(str(err))
+        delta = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        journal.apply_delta(
+            delta.get("entries", []) or [],
+            delta.get("tombstones", []) or [],
+        )
+        return delta
 
-    def enqueue(self, entry: dict) -> None:
-        """本地入队并唤醒后台同步线程（**不联网、不阻塞**）。"""
-        self._store_in_outbox(entry)
-        self._outbox_event.set()
+    def full_sync(self) -> None:
+        """完整同步一次：今天 CRDT 双向合并 → 历史日与垃圾桶哈希对账 → 同步报告。"""
+        gen = self._current_gen()
+        self.sync_today()
+        self._mark_synced(gen)
+        self.sync_history_files()
+        self.sync_reports()
 
-    @staticmethod
-    def _has_outbox_items() -> bool:
-        with file_lock(_outbox_path()):
-            return bool(_load_outbox() or _load_deletes())
+    def run_full_sync(self) -> None:
+        """与后台同步互斥地做一次完整同步。"""
+        with self._sync_lock:
+            self.full_sync()
 
     def background_sync_loop(
         self, *, initial_synced: bool = False, interval: float = 5.0
     ) -> None:
         """唯一后台同步线程：
-        - 未同步（启动离线或中途断线）：每隔 interval 秒尝试重连并完整对账（full_sync）；
-        - 已同步：在线空闲时零网络流量，有新记录/删除入队时立即冲刷离线队列（失败则转入重连）。
+        - 未同步（启动离线 / 断线 / 跨零点）：每隔 interval 秒尝试完整对账（full_sync）；
+        - 已同步：在线空闲零流量；本地写入或 `/d` 触发 `notify_local_change()` 后立即执行 `sync_today()`。
         """
         synced = initial_synced
         while True:
@@ -637,88 +579,19 @@ class SyncClient:
                     logger.debug("background_full_sync_failed error=%s", error)
                     time.sleep(interval)
                 continue
-            self._outbox_event.wait(timeout=interval)
-            self._outbox_event.clear()
-            if not self._has_outbox_items():
-                continue
+            if not self._is_dirty():
+                self._dirty_event.wait(timeout=interval)
+                self._dirty_event.clear()
+                if not self._is_dirty():
+                    continue
+            gen = self._current_gen()
             try:
                 with self._sync_lock:
-                    self.send_pending()
+                    self.sync_today()
+                self._mark_synced(gen)
             except Exception as error:  # noqa: BLE001
-                logger.debug("background_push_failed error=%s", error)
+                logger.debug("background_sync_today_failed error=%s", error)
                 synced = False
-
-    def push_new(self, entry: dict) -> None:
-        """先把条目写入 outbox，再尝试立即 push。离线则留在队列。"""
-        self._store_in_outbox(entry)
-        try:
-            self.send_pending()
-        except SyncError:
-            pass
-
-    def send_pending(self) -> dict:
-        """冲刷离线队列：仅发“今天”的条目与删除；过期（date != 今天）直接作废清除。"""
-        with file_lock(_outbox_path()):
-            outbox = _load_outbox()
-            deletes = _load_deletes()
-            today = journal.today_utc8()
-            pending = [e for e in outbox if e.get("date") == today]
-            pending_deletes = [d for d in deletes if d.get("date") == today]
-            if len(pending) != len(outbox) or len(pending_deletes) != len(deletes):
-                _save_outbox(pending, pending_deletes)
-            if not pending and not pending_deletes:
-                return {
-                    "accepted": [],
-                    "entries": [],
-                    "tombstones": [],
-                }
-        resp = self._call_raw(
-            "push",
-            {"entries": pending, "deletes": pending_deletes},
-        )
-        ok = bool(resp.get("ok"))
-        code = resp.get("code")
-        delta = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-        if not ok and code != 422:
-            raise SyncError(str(resp.get("error") or f"服务端返回 {code}"))
-        rejected = set(delta.get("rejected") or [])
-        accepted = set(delta.get("accepted") or [])
-        removed = rejected | accepted if code == 422 else accepted
-        with file_lock(_outbox_path()):
-            current = _load_outbox()
-            current_deletes = _load_deletes()
-            _save_outbox(
-                [e for e in current if e["entry_id"] not in removed],
-                [d for d in current_deletes if d["entry_id"] not in removed],
-            )
-        if code == 422:
-            return {
-                "accepted": sorted(accepted),
-                "entries": [],
-                "tombstones": [],
-                "rejected": sorted(rejected),
-            }
-        self._apply_delta(delta)
-        return delta
-
-    # ---------- 完整同步（启动 / 重连自动对账） ----------
-
-    def full_sync(self) -> None:
-        """完整同步一次：冲刷离线队列 → 拉取今天全量合并 → 历史日与垃圾桶哈希对账 → 同步报告。"""
-        self.send_pending()
-        self.reconcile()
-        self.sync_history_files()
-        self.sync_reports()
-
-    def run_full_sync(self) -> None:
-        """与后台推送互斥地做一次完整同步。"""
-        with self._sync_lock:
-            self.full_sync()
-
-    def reconcile(self) -> None:
-        """拉取“今天”全量条目与墓碑，合并进本地“今天”文件。"""
-        delta = self._call("pull")
-        self._apply_delta(delta)
 
     # ---------- 历史日与垃圾桶整文件校验 ----------
 
@@ -744,16 +617,23 @@ class SyncClient:
         """历史日（date < 今天）与垃圾桶哈希清单对账：仅哈希不同才整文件覆盖。"""
         records_dir = journal.records_dir()
         records_dir.mkdir(parents=True, exist_ok=True)
+        records_resolved = records_dir.resolve()
         today = journal.today_utc8()
         try:
             data = self._call("records_list") or {}
         except SyncError:
             return
-        cloud = {f["date"]: f["sha256"] for f in (data.get("files") or [])}
+        cloud = {
+            f["date"]: f["sha256"]
+            for f in (data.get("files") or [])
+            if isinstance(f, dict) and journal._valid_iso_date(f.get("date"))
+        }
         for date in sorted(cloud):
             if date == today:
                 continue
-            path = records_dir / f"{date}.md"
+            path = (records_dir / f"{date}.md").resolve()
+            if not path.is_relative_to(records_resolved):
+                continue
             if path.exists() and self._file_sha256(path) == cloud[date]:
                 continue
             content = self._fetch_record_file(date)

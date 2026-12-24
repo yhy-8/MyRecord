@@ -1,4 +1,4 @@
-"""stdio 同步协议语义测试：pull/push 始终返回「今天」全量（无遗留 token 字段）。"""
+"""stdio 整日 CRDT 同步协议测试（sync_today 幂等合集、墓碑胜出、非法类型 400）。"""
 
 import datetime
 import tempfile
@@ -26,29 +26,34 @@ class StdioSyncProtocolTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _push(self, entry):
+    def _sync(self, *, entries=None, deletes=None, date=None):
         return self.session.handle_request(
-            {"id": 1, "op": "push", "device": "ver-test", "entries": [entry]}
+            {
+                "id": 1,
+                "op": "sync_today",
+                "device": "ver-test",
+                "date": date or today_utc8(),
+                "entries": entries if entries is not None else [],
+                "deletes": deletes if deletes is not None else [],
+            }
         )
 
-    def test_pull_always_returns_full_today_without_legacy_token(self):
-        self._push({"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"})
-        r1 = self.session.handle_request({"id": 2, "op": "pull", "device": "ver-test"})
-        self.assertTrue(r1["ok"])
-        self.assertEqual(["a-1"], [e["entry_id"] for e in r1["data"]["entries"]])
-        self.assertNotIn("token", r1["data"])
-
-    def test_push_returns_full_gap_free_today_state(self):
-        self._push({"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"})
-        r = self._push({"entry_id": "b-1", "date": today_utc8(), "ts": _ts(9), "text": "y"})
+    def test_empty_sync_today_acts_as_full_pull(self):
+        self._sync(entries=[{"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"}])
+        r = self._sync()
         self.assertTrue(r["ok"])
+        self.assertEqual(["a-1"], [e["entry_id"] for e in r["data"]["entries"]])
         self.assertNotIn("token", r["data"])
-        appeared = {e["entry_id"] for e in r["data"]["entries"]}
-        self.assertEqual({"a-1", "b-1"}, appeared)
 
-    def test_push_bad_request_when_entries_not_a_list(self):
+    def test_sync_today_merges_entries_from_multiple_devices_gap_free(self):
+        self._sync(entries=[{"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"}])
+        r = self._sync(entries=[{"entry_id": "b-1", "date": today_utc8(), "ts": _ts(9), "text": "y"}])
+        self.assertTrue(r["ok"])
+        self.assertEqual({"a-1", "b-1"}, {e["entry_id"] for e in r["data"]["entries"]})
+
+    def test_sync_today_bad_request_when_entries_not_a_list(self):
         r = self.session.handle_request(
-            {"id": 1, "op": "push", "device": "ver-test", "entries": "not-a-list"}
+            {"id": 1, "op": "sync_today", "device": "ver-test", "entries": "not-a-list"}
         )
         self.assertFalse(r["ok"])
         self.assertEqual(400, r["code"])

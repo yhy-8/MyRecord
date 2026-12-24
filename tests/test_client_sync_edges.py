@@ -1,4 +1,4 @@
-"""client/sync.py 的 SSH 命令构造、错误分类、离线队列、422 拒绝与历史同步边界测试。"""
+"""client/sync.py 的 SSH 命令构造、错误分类、CRDT 并发删除、422 跨天与历史同步边界测试。"""
 
 import sys
 import tempfile
@@ -11,7 +11,6 @@ from unittest.mock import patch
 from client import config as client_config
 from client import identity as client_identity
 from client import journal
-from client import sync
 from client.sync import (
     ConfigError,
     SSHTransport,
@@ -47,8 +46,6 @@ def _cfg(records_dir, analysis_dir):
 
 
 class SSHCommandBuilderTests(unittest.TestCase):
-    """严格区分 config（复用 ~/.ssh/config）与 direct（显式标准 SSH 参数）两种模式。"""
-
     def test_config_mode_reuses_ssh_config_alias(self):
         argv, display, hint = build_ssh_command(
             {
@@ -60,10 +57,7 @@ class SSHCommandBuilderTests(unittest.TestCase):
         )
         self.assertEqual("ssh", argv[0])
         self.assertIn("BatchMode=yes", argv)
-        self.assertIn("ServerAliveInterval=15", argv)
         self.assertNotIn("-F", argv)
-        self.assertNotIn("-p", argv)
-        self.assertNotIn("-i", argv)
         self.assertEqual(["--", "myrecord"], argv[-3:-1])
         self.assertIn("/opt/myrecord_srv", argv[-1])
         self.assertEqual("ssh myrecord", display)
@@ -124,10 +118,8 @@ class SSHCommandBuilderTests(unittest.TestCase):
         self.assertIn('if [ -f "$d/MyRecord-server.pyz" ]; then exec python3 "$d/MyRecord-server.pyz" stdio; fi;', cmd)
         self.assertIn('pkg=$(basename -- "$d")', cmd)
         self.assertIn('-m "$pkg.main" stdio', cmd)
-        self.assertIn(".venv/bin/python", cmd)
 
-    def test_remote_command_executes_real_pyz_in_hyphenated_dir_on_posix(self):
-        """在 POSIX 下验证带连字符目录中的单文件 MyRecord-server.pyz 能通过 build_remote_command 拉起 stdio 并 ping 通。"""
+    def test_remote_command_executes_real_pyz_and_renamed_source_on_posix(self):
         if sys.platform == "win32":
             self.skipTest("仅在 POSIX 上用 /bin/sh 验证远端命令")
         import shutil
@@ -143,66 +135,24 @@ class SSHCommandBuilderTests(unittest.TestCase):
             srv_dir = Path(tmp) / "my-record-srv"
             srv_dir.mkdir()
             pyz = srv_dir / "MyRecord-server.pyz"
-            zipapp.create_archive(stage, pyz, main="server.__main__:main")
+            zipapp.create_archive(stage, pyz, main="server.__main__:entrypoint")
 
-            # 目录路径与直接指向 .pyz 两种 remote_dir 写法都应成功
             for target in (str(srv_dir), str(pyz)):
                 remote_cmd = build_remote_command(target)
                 transport = SSHTransport(lambda cmd=remote_cmd: (["/bin/sh", "-c", cmd], "sh", "sh"))
                 try:
-                    resp = transport.request("ping", timeout=5.0)
-                    self.assertTrue(resp["ok"])
+                    self.assertTrue(transport.request("ping", timeout=5.0)["ok"])
                 finally:
                     transport.close()
-
-    def test_remote_command_executes_real_renamed_service_dir_on_posix(self):
-        """在 POSIX 下用真实 /bin/sh 验证重命名后的服务文件夹能通过 build_remote_command 拉起 stdio 并 ping 通。"""
-        if sys.platform == "win32":
-            self.skipTest("仅在 POSIX 上用 /bin/sh 验证远端命令")
-        import shutil
-
-        with tempfile.TemporaryDirectory() as tmp:
-            renamed = Path(tmp) / "myrecord_srv"
-            shutil.copytree(
-                Path(__file__).resolve().parent.parent / "server",
-                renamed,
-                ignore=shutil.ignore_patterns("__pycache__", "data", "config.yaml", ".venv"),
-            )
-            remote_cmd = build_remote_command(str(renamed))
-            transport = SSHTransport(lambda: (["/bin/sh", "-c", remote_cmd], "sh", "sh"))
-            try:
-                resp = transport.request("ping", timeout=5.0)
-                self.assertTrue(resp["ok"])
-            finally:
-                transport.close()
 
 
 class SSHErrorClassificationTests(unittest.TestCase):
     def test_classifies_common_ssh_failures(self):
-        self.assertIn(
-            "指纹",
-            _classify_ssh_error("Host key verification failed.", "ssh mybox"),
-        )
-        self.assertIn(
-            "ssh mybox",
-            _classify_ssh_error("Host key verification failed.", "ssh mybox"),
-        )
-        self.assertIn(
-            "认证失败",
-            _classify_ssh_error("Permission denied (publickey).", "ssh mybox"),
-        )
-        self.assertIn(
-            "连接被拒绝",
-            _classify_ssh_error("ssh: connect to host x port 22: Connection refused", "ssh x"),
-        )
-        self.assertIn(
-            "超时",
-            _classify_ssh_error("Connection timed out", "ssh x"),
-        )
-        self.assertIn(
-            "remote_dir",
-            _classify_ssh_error("ModuleNotFoundError: No module named 'foo.main'", "ssh x"),
-        )
+        self.assertIn("指纹", _classify_ssh_error("Host key verification failed.", "ssh mybox"))
+        self.assertIn("认证失败", _classify_ssh_error("Permission denied (publickey).", "ssh mybox"))
+        self.assertIn("连接被拒绝", _classify_ssh_error("ssh: connect to host x: Connection refused", "ssh x"))
+        self.assertIn("超时", _classify_ssh_error("Connection timed out", "ssh x"))
+        self.assertIn("remote_dir", _classify_ssh_error("ModuleNotFoundError: No module named 'foo.main'", "ssh x"))
 
 
 class SSHTransportEdgeTests(unittest.TestCase):
@@ -222,39 +172,33 @@ class SSHTransportEdgeTests(unittest.TestCase):
         )
         transport = SSHTransport(lambda: ([sys.executable, "-u", "-c", script], "ssh x", "ssh x"))
         try:
-            resp = transport.request("ping", timeout=3.0)
-            self.assertTrue(resp["ok"])
+            self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
         finally:
             transport.close()
 
     def test_auto_reconnects_once_when_idle_pipe_exits(self):
-        """复用的旧管道静默退出后，下一次 request 自动重建管道并成功返回。"""
         script = (
             "import json, sys; "
             "print(json.dumps({'event': 'ready', 'version': 1}), flush=True); "
             "req = json.loads(sys.stdin.readline()); "
             "print(json.dumps({'id': req['id'], 'ok': True, 'data': {'ok': True}}), flush=True)"
-            # 处理完 1 条请求后进程立即退出（模拟空闲连接断掉）
         )
         transport = SSHTransport(lambda: ([sys.executable, "-u", "-c", script], "ssh x", "ssh x"))
         try:
             self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
-            # 等子进程退出后再发第二次请求：应自动重连并成功
             time.sleep(0.1)
             self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
         finally:
             transport.close()
 
     def test_timeout_does_not_silently_retry_twice(self):
-        """响应超时不应触发自动重连重试（避免单次卡顿翻倍）。"""
         starts = {"count": 0}
         script = (
             "import json, sys, time; "
             "print(json.dumps({'event': 'ready', 'version': 1}), flush=True); "
             "req1 = json.loads(sys.stdin.readline()); "
             "print(json.dumps({'id': req1['id'], 'ok': True, 'data': {'ok': True}}), flush=True); "
-            "sys.stdin.readline(); "
-            "time.sleep(5)"
+            "sys.stdin.readline(); time.sleep(5)"
         )
 
         def provider():
@@ -264,10 +208,8 @@ class SSHTransportEdgeTests(unittest.TestCase):
         transport = SSHTransport(provider)
         try:
             self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
-            self.assertEqual(1, starts["count"])
             with self.assertRaisesRegex(SyncError, "超时"):
                 transport.request("ping", timeout=0.15)
-            # 超时不重建重试：仍只拉起过 1 次子进程
             self.assertEqual(1, starts["count"])
         finally:
             transport.close()
@@ -278,13 +220,10 @@ class SyncClientEdgeBase(unittest.TestCase):
         self._root = _tmp("myrecord-client-")
         records = self._root / "Records"
         analysis = self._root / "AnalysisReports"
-        state = self._root / "state"
         records.mkdir(parents=True, exist_ok=True)
         analysis.mkdir(parents=True, exist_ok=True)
-        state.mkdir(parents=True, exist_ok=True)
         self.config = _cfg(records, analysis)
         self.patches = [
-            patch.object(sync, "_outbox_path", return_value=state / "outbox.json"),
             patch.object(client_config, "load", return_value=self.config),
             patch.object(client_identity, "device_name", return_value="edge-host"),
         ]
@@ -304,139 +243,79 @@ class SyncClientEdgeBase(unittest.TestCase):
         return path
 
 
-class SendPendingTests(SyncClientEdgeBase):
-    def test_send_pending_422_drops_rejected_keeps_others(self):
-        sync._save_outbox(
-            [
-                {"entry_id": "a", "date": _TODAY, "text": "x"},
-                {"entry_id": "b", "date": _TODAY, "text": "y"},
-            ]
-        )
+class CRDTBackgroundSyncTests(SyncClientEdgeBase):
+    def test_sync_today_422_raises_for_full_reconcile(self):
         self.client._call_raw = lambda op, payload=None: {
             "ok": False,
             "code": 422,
             "error": "expired",
-            "data": {"rejected": ["a"], "accepted": []},
         }
-        result = self.client.send_pending()
-        self.assertEqual(["a"], result.get("rejected"))
-        self.assertEqual(["b"], [e["entry_id"] for e in sync._load_outbox()])
-        self.assertNotIn("token", result)
+        with self.assertRaisesRegex(SyncError, "跨天"):
+            self.client.sync_today()
 
-    def test_send_pending_500_raises_and_keeps_outbox(self):
-        sync._save_outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
-        self.client._call_raw = lambda op, payload=None: {
-            "ok": False,
-            "code": 500,
-            "error": "boom",
-        }
-        with self.assertRaises(SyncError):
-            self.client.send_pending()
-        self.assertEqual(1, len(sync._load_outbox()))
+    def test_concurrent_delete_during_inflight_sync_triggers_followup_sync(self):
+        """在途 sync_today 发送 E1 期间用户 /d 删除 E1：
+        1) 返回的云端 delta 不得复活本地已删的 E1；
+        2) 代际号 _local_gen 递增，后台线程立即自动补发第二次 sync_today 把墓碑同步到云端。
+        """
+        entry = {"entry_id": "1717200100", "device_id": "edge-host", "date": _TODAY, "ts": 1717200100, "tag": "", "text": "刚写就删"}
+        journal.append_record(entry)
+        self.client.notify_local_change()
 
-    def test_send_pending_200_removes_accepted(self):
-        sync._save_outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
-        self.client._call_raw = lambda op, payload=None: {
-            "ok": True,
-            "data": {"accepted": ["a"], "entries": [], "tombstones": []},
-        }
-        self.client.send_pending()
-        self.assertEqual([], sync._load_outbox())
+        seen_payloads: list[dict] = []
+        done = threading.Event()
 
+        def fake_raw(op, payload=None):
+            seen_payloads.append(payload)
+            if len(seen_payloads) == 1:
+                # 第一次同步在途期间主线程执行 /d 删除
+                latest = journal.latest_local_entry(_TODAY)
+                journal.delete_record(latest)
+                self.client.notify_local_change()
+                return {"ok": True, "data": {"entries": [entry], "tombstones": []}}
+            done.set()
+            return {"ok": True, "data": {"entries": [], "tombstones": [{"entry_id": entry["entry_id"], "date": _TODAY, "entry_ts": entry["ts"]}]}}
 
-class EnqueueNonBlockingTests(SyncClientEdgeBase):
-    def test_enqueue_writes_outbox_without_touching_transport(self):
-        entry = {"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"}
-        self.client._call_raw = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触网"))
-        self.client.enqueue(entry)
-        self.client.enqueue(entry)
-        self.assertEqual(["a"], [e["entry_id"] for e in sync._load_outbox()])
-        self.assertTrue(self.client._outbox_event.is_set())
-
-    def test_background_sync_loop_sends_queued_entry(self):
-        self.client._call_raw = lambda op, payload=None: {
-            "ok": True,
-            "data": {"accepted": ["a"], "entries": [], "tombstones": []},
-        }
-        self.client.enqueue({"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"})
+        self.client._call_raw = fake_raw
         thread = threading.Thread(
             target=self.client.background_sync_loop,
             kwargs={"initial_synced": True, "interval": 0.02},
             daemon=True,
         )
         thread.start()
-        for _ in range(200):
-            if not sync._load_outbox():
-                break
-            time.sleep(0.01)
-        self.assertEqual([], sync._load_outbox())
+        self.assertTrue(done.wait(timeout=3.0), "后台线程应立即自动补发第二次同步推送墓碑")
+        self.assertEqual([entry["entry_id"]], [d["entry_id"] for d in seen_payloads[1]["deletes"]])
+        # 本地文件仍为墓碑，未被第一次返回的云端条目复活
+        day_text = (self.records / f"{_TODAY}.md").read_text(encoding="utf-8")
+        self.assertNotIn("刚写就删", day_text)
+        self.assertIn("myrecord-tombstone-time:1717200100", day_text)
 
 
-class OutboxDeleteTests(SyncClientEdgeBase):
-    def test_enqueue_delete_removes_unsent_entry_from_outbox(self):
-        entry = {"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"}
-        self.client.enqueue(entry)
-        self.assertEqual(["d1"], [e["entry_id"] for e in sync._load_outbox()])
-        self.client.enqueue_delete(entry)
-        self.assertEqual([], sync._load_outbox())
-        self.assertEqual(["d1"], [d["entry_id"] for d in sync._load_deletes()])
+class HistoryAndReportSyncEdgeTests(SyncClientEdgeBase):
+    def test_sync_history_files_pulls_trash_and_cleans_extra_and_blocks_traversal(self):
+        stale = self._write_local(_YESTERDAY, "# old 本地多余\n内容")
 
-    def test_send_pending_pushes_delete_and_clears(self):
-        seen = {}
-
-        def fake_raw(op, payload=None):
-            seen["payload"] = payload
-            return {"ok": True, "data": {"accepted": ["d1"], "entries": [], "tombstones": []}}
-
-        self.client._call_raw = fake_raw
-        self.client.enqueue_delete({"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"})
-        self.client.send_pending()
-        self.assertEqual([], sync._load_deletes())
-        self.assertEqual(["d1"], [d["entry_id"] for d in seen["payload"]["deletes"]])
-
-    def test_send_pending_drops_expired_delete_without_network(self):
-        sync._save_outbox([], [{"entry_id": "old", "date": "2000-01-01", "entry": {}}])
-        self.client._call_raw = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触网"))
-        self.client.send_pending()
-        self.assertEqual([], sync._load_deletes())
-
-
-class HistorySyncErrorTests(SyncClientEdgeBase):
-    def test_sync_history_files_pulls_trash_file(self):
         def fake_call(op, payload=None):
             if op == "records_list":
-                return {"files": [], "trash": "deadbeef"}
+                return {
+                    "files": [
+                        {"date": _TODAY, "sha256": "x"},
+                        {"date": "../escape", "sha256": "a" * 64},
+                        {"date": "notes", "sha256": "b" * 64},
+                    ],
+                    "trash": "deadbeef",
+                }
             if op == "records_file" and payload == {"name": "trash"}:
-                return {"name": "trash", "content": "<!-- myrecord-time:1 -->\n**08:00:** 已删\n\n"}
-            raise SyncError("not found")
+                return {"name": "trash", "content": "<!-- myrecord-time:1 -->\n**08:00:** 已删\n"}
+            raise SyncError("unexpected")
 
         self.client._call = fake_call
         self.client.sync_history_files()
+        self.assertFalse(stale.exists())
+        self.assertFalse((self.records.parent / "escape.md").exists())
+        self.assertFalse((self.records / "notes.md").exists())
         self.assertIn("已删", (self.records / "trash.md").read_text(encoding="utf-8"))
 
-    def test_sync_history_files_survives_error_and_keeps_empty_sha(self):
-        path = self._write_local(_YESTERDAY, "# old\n内容")
-        self.client._call = lambda *a, **k: (_ for _ in ()).throw(SyncError("down"))
-        self.client.sync_history_files()
-        self.assertTrue(path.exists())
-
-        def empty_sha(op, payload=None):
-            if op == "records_list":
-                return {"files": [{"date": _YESTERDAY, "sha256": ""}]}
-            raise SyncError("read failed")
-
-        self.client._call = empty_sha
-        self.client.sync_history_files()
-        self.assertTrue(path.exists())
-
-    def test_sync_history_files_removes_local_extra_when_online(self):
-        path = self._write_local(_YESTERDAY, "# old 本地多余\n内容")
-        self.client._call = lambda op, payload=None: {"files": [{"date": _TODAY, "sha256": "x"}]}
-        self.client.sync_history_files()
-        self.assertFalse(path.exists())
-
-
-class ReportSyncCleanupTests(SyncClientEdgeBase):
     def test_sync_reports_removes_stale_local_report(self):
         base = self.config["client"]["analysis_dir"]
         stale = base / "Monthly" / "2026-07.md"

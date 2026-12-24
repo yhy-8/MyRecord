@@ -40,8 +40,6 @@ class ClientCLIUnconfiguredOfflineTests(unittest.TestCase):
             "text": "首次本地记录",
         }
         with patch.object(
-            client_sync, "_outbox_path", return_value=root / "outbox.json"
-        ), patch.object(
             client_config,
             "load",
             return_value={
@@ -60,14 +58,13 @@ class ClientCLIUnconfiguredOfflineTests(unittest.TestCase):
         ):
             client = SyncClient()
             client_journal.append_record(entry)
-            client.push_new(entry)
+            client.notify_local_change()
 
             day = (records / f"{today}.md").read_text(encoding="utf-8")
             self.assertIn("首次本地记录", day)
             self.assertIn("e-fresh-1", day)
-
-        outbox = json.loads((root / "outbox.json").read_text(encoding="utf-8"))
-        self.assertEqual(1, len(outbox["entries"]))
+            self.assertFalse((root / "outbox.json").exists())
+            self.assertFalse((root / "state.json").exists())
 
 
 class ClientCLIPlainInputTests(unittest.TestCase):
@@ -82,13 +79,12 @@ class ClientCLIPlainInputTests(unittest.TestCase):
             client = Mock()
             cli_app._write_record(client, "普通记录")
 
-            entry = client.enqueue.call_args.args[0]
+            entry = journal.append_record.call_args.args[0]
             self.assertEqual("e2e-a-1", entry["entry_id"])
             self.assertEqual("e2e-a", entry["device_id"])
             self.assertEqual("普通记录", entry["text"])
             self.assertGreaterEqual(entry["ts"], 10_000_000_000)
-            journal.append_record.assert_called_once_with(entry)
-            client.push_new.assert_not_called()
+            client.notify_local_change.assert_called_once_with()
 
 
 class ClientCLICommandRoutingTests(unittest.TestCase):
@@ -132,7 +128,7 @@ class ClientCLICommandRoutingTests(unittest.TestCase):
             clear.assert_called_once()
             show_day.assert_called_once()
             client.full_sync.assert_called_once()
-            client.enqueue_delete.assert_called_once()
+            client.notify_local_change.assert_called_once()
             client.status.assert_called_once()
             client.close.assert_called_once()
             journal.append_record.assert_not_called()

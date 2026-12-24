@@ -32,7 +32,8 @@ automation:
   weekly_report: true
   monthly_report: true
 
-# 数据目录（相对本配置文件所在目录，即 MyRecord-server.pyz 同级目录或 server/）
-diary_dir: "./data/Records"
-analysis_dir: "./data/AnalysisReports"
-log_dir: "./data/Log"
+# Records / AnalysisReports / Log 默认自动继承上方 server.data_dir，无需重复填写；
+# 如需单独覆写，可取消注释：
+# diary_dir: "./data/Records"
+# analysis_dir: "./data/AnalysisReports"
+# log_dir: "./data/Log"

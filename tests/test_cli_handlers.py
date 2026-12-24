@@ -136,7 +136,7 @@ class HandleDeleteTests(unittest.TestCase):
             journal.latest_local_entry.return_value = entry
             journal.delete_record.return_value = True
             cli_app._handle_delete(client)
-        client.enqueue_delete.assert_called_once_with(entry)
+        client.notify_local_change.assert_called_once_with()
         self.assertIn("已删除本地最新一条", "\n".join(FakeConsole.printed))
 
     def test_handle_delete_no_record(self):
@@ -144,7 +144,7 @@ class HandleDeleteTests(unittest.TestCase):
         with patch.object(cli_app, "journal") as journal:
             journal.latest_local_entry.return_value = None
             cli_app._handle_delete(client)
-        client.enqueue_delete.assert_not_called()
+        client.notify_local_change.assert_not_called()
         self.assertIn("当天暂无记录", "\n".join(FakeConsole.printed))
 
 

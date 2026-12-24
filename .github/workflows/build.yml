@@ -36,9 +36,9 @@ jobs:
           find build_client -type d \( -name '*.dist-info' -o -name '__pycache__' \) -exec rm -rf {} +
           cp -r client build_client/client
           find build_client/client -type d -name '__pycache__' -exec rm -rf {} +
-          rm -f build_client/client/config.yaml build_client/client/state.json build_client/client/outbox.json
+          rm -f build_client/client/config.yaml
           python -m zipapp build_client \
-            -m "client.__main__:main" \
+            -m "client.__main__:entrypoint" \
             -p "/usr/bin/env python3" \
             -c \
             -o dist/client/MyRecord.pyz
@@ -61,7 +61,7 @@ jobs:
           rm -rf build_server/server/data build_server/server/.venv build_server/server/backups
           rm -f build_server/server/config.yaml
           python -m zipapp build_server \
-            -m "server.__main__:main" \
+            -m "server.__main__:entrypoint" \
             -p "/usr/bin/env python3" \
             -c \
             -o dist/server/MyRecord-server.pyz
@@ -79,15 +79,20 @@ jobs:
               subprocess.run([sys.executable, "-I", str(pyz), "--help"], check=True, stdout=subprocess.DEVNULL)
               res = subprocess.run(
                   [sys.executable, "-I", str(pyz), "stdio"],
-                  input=json.dumps({"id": 1, "op": "ping", "device": "ci"}) + "\n",
+                  input=(
+                      json.dumps({"id": 1, "op": "ping", "device": "ci"}) + "\n"
+                      + json.dumps({"id": 2, "op": "sync_today", "device": "ci", "entries": [], "deletes": []}) + "\n"
+                  ),
                   capture_output=True, text=True, check=True,
               )
               frames = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
               assert frames[0]["event"] == "ready", frames
               assert frames[1]["ok"] is True, frames
+              assert frames[2]["ok"] is True and frames[2]["data"] == {"entries": [], "tombstones": []}, frames
               assert (home / "data" / "Records").is_dir()
               subprocess.run([sys.executable, "-I", str(pyz), "backup"], check=True)
               assert list((home / "backups").glob("MyRecord-data-*.tar.gz"))
+              assert subprocess.run([sys.executable, "-I", str(pyz), "backup", "--keep", "0"], capture_output=True).returncode == 2
           PY
           ls -lh dist/server/
 

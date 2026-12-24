@@ -1,20 +1,18 @@
 """跨平台终端输入：逐字符、Unicode 感知退格（Windows + POSIX）。
-Windows 用控制台事件
-（ReadConsoleInputW）读入并合并 UTF-16 surrogate；POSIX TTY 在 raw 模式下逐字节累积成
-完整码点。二者退格都按【整字符】删除，避免 locale 未知时多字节字符被删掉半个字节、
-留下坏字符被写入日记。
+
+Windows 用控制台事件（ReadConsoleInputW）读入并合并 UTF-16 surrogate；
+POSIX TTY 在 raw 模式下逐字节累积成完整码点。二者退格都按【整字符】删除，
+避免 locale 未知时多字节字符被删掉半个字节、留下坏字符被写入日记。
 """
 
 import ctypes
 import os
-import queue
 import select
 import shutil
 import sys
 import time
 
 from rich.cells import cell_len
-from rich.console import Console
 
 
 def _configure_utf8_stdio() -> None:
@@ -60,14 +58,11 @@ except ImportError:
     IS_WINDOWS = False
 
 
-console = Console()
-_NOTIFICATIONS: queue.SimpleQueue[tuple[str, str | None]] = queue.SimpleQueue()
-
-_WINDOWS_NOTIFICATION_INTERVAL_MS = 50
 _STD_INPUT_HANDLE = -10
 _KEY_EVENT = 0x0001
 _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 258
+_WAIT_INFINITE = 0xFFFFFFFF
 
 
 class _WindowsCharacter(ctypes.Union):
@@ -102,20 +97,6 @@ class _WindowsInputEvent(ctypes.Structure):
     ]
 
 
-def post_notification(message: str, style: str | None = None) -> None:
-    """Queue a worker-thread notification for rendering by the input thread."""
-    _NOTIFICATIONS.put((message, style))
-
-
-def _pending_notifications() -> list[tuple[str, str | None]]:
-    notifications = []
-    while True:
-        try:
-            notifications.append(_NOTIFICATIONS.get_nowait())
-        except queue.Empty:
-            return notifications
-
-
 def _start_input(prompt: str) -> None:
     sys.stdout.write(prompt)
     sys.stdout.flush()
@@ -138,18 +119,6 @@ def _redraw_line(
     prompt: str, characters: list[str], removed_character: str
 ) -> None:
     _clear_rendered_input(prompt, [*characters, removed_character])
-    sys.stdout.write(prompt + "".join(characters))
-    sys.stdout.flush()
-
-
-def _show_notifications(prompt: str, characters: list[str]) -> None:
-    notifications = _pending_notifications()
-    if not notifications:
-        return
-    _clear_rendered_input(prompt, characters)
-    sys.stdout.flush()
-    for message, style in notifications:
-        console.print(message, style=style, markup=False)
     sys.stdout.write(prompt + "".join(characters))
     sys.stdout.flush()
 
@@ -229,9 +198,6 @@ def _safe_input_unix(prompt: str) -> str:
         tty.setraw(file_descriptor)
         characters: list[str] = []
         while True:
-            if not select.select([file_descriptor], [], [], 0.1)[0]:
-                _show_notifications(prompt, characters)
-                continue
             byte = os.read(file_descriptor, 1)
             if not byte:
                 break
@@ -295,17 +261,10 @@ def _safe_input_windows(prompt: str) -> str:
 
     while True:
         if input_handle is None:
-            if not msvcrt.kbhit():
-                _show_notifications(prompt, characters)
-                time.sleep(_WINDOWS_NOTIFICATION_INTERVAL_MS / 1000)
-                continue
             incoming = [_windows_character()]
         else:
-            _show_notifications(prompt, characters)
             try:
-                incoming = _read_windows_input_event(
-                    input_handle, _WINDOWS_NOTIFICATION_INTERVAL_MS
-                )
+                incoming = _read_windows_input_event(input_handle, _WAIT_INFINITE)
             except (AttributeError, OSError, TypeError, ValueError):
                 input_handle = None
                 continue

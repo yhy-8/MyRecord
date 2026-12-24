@@ -1,20 +1,19 @@
 """SSH stdio 单线程 JSON-Lines 同步会话（零监听端口、无后台推送线程）。
 
-客户端通过一条常驻 SSH 子进程拉起 `python -m <pkg>.main stdio`，按同步“一问一答”
-方式通过 stdin/stdout 交互（每行一条 UTF-8 JSON）：
+客户端通过一条常驻 SSH 子进程拉起服务端 `stdio` 子命令，按同步“一问一答”方式
+通过 stdin/stdout 交互（每行一条 UTF-8 JSON）：
 
 启动握手帧（服务端立即输出）：
   {"event": "ready", "version": 1}
 
-客户端请求 → 服务端响应：
+客户端请求 → 服务端响应（共 7 个正交操作）：
   {"id": 1, "op": "ping"}
-  {"id": 2, "op": "push", "device": "MK8", "entries": [...], "deletes": [...]}
-  {"id": 3, "op": "pull", "device": "MK8"}
-  {"id": 4, "op": "records_list", "device": "MK8"}
-  {"id": 5, "op": "records_file", "device": "MK8", "name": "2026-07-14" | "trash"}
-  {"id": 6, "op": "reports_list", "device": "MK8", "kind": ""}
-  {"id": 7, "op": "report_file", "device": "MK8", "rel": "Weekly/..."}
-  {"id": 8, "op": "status", "device": "MK8"}
+  {"id": 2, "op": "sync_today", "device": "MK8", "date": "2026-07-14", "entries": [...], "deletes": [...]}
+  {"id": 3, "op": "records_list", "device": "MK8"}
+  {"id": 4, "op": "records_file", "device": "MK8", "name": "2026-07-14" | "trash"}
+  {"id": 5, "op": "reports_list", "device": "MK8", "kind": ""}
+  {"id": 6, "op": "report_file", "device": "MK8", "rel": "Weekly/..."}
+  {"id": 7, "op": "status", "device": "MK8"}
 
 纯数据同步 + 只读状态查询，单线程无锁；加密与鉴权完全由 OpenSSH 负责。
 """
@@ -33,7 +32,7 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _valid_iso_date(value: object) -> bool:
-    """判断是否为合法 YYYY-MM-DD（供 records_file 防路径穿越）。"""
+    """判断是否为合法 YYYY-MM-DD（供 records_list / records_file 防路径穿越）。"""
     if not isinstance(value, str) or not _ISO_DATE_RE.match(value):
         return False
     try:
@@ -61,7 +60,7 @@ class StdioSession:
         self.automation_status = automation_status or (lambda: {})
         self.status_ai = status_ai or (lambda: {})
 
-    # ---------- 单个请求分发 ----------
+    # ---------- 请求分发 ----------
 
     def handle_request(self, req: dict) -> dict:
         req_id = req.get("id")
@@ -70,10 +69,8 @@ class StdioSession:
         try:
             if op == "ping":
                 return {"id": req_id, "ok": True, "data": {"ok": True}}
-            if op == "push":
-                return self._push(req_id, device, req)
-            if op == "pull":
-                return self._pull(req_id, device)
+            if op == "sync_today":
+                return self._sync_today(req_id, device, req)
             if op == "records_list":
                 return self._records_list(req_id, device)
             if op == "records_file":
@@ -89,7 +86,7 @@ class StdioSession:
             logger.exception("stdio_op_error op=%s device=%s", op, device)
             return {"id": req_id, "ok": False, "code": 500, "error": str(error)}
 
-    def _push(self, req_id, device: str, req: dict) -> dict:
+    def _sync_today(self, req_id, device: str, req: dict) -> dict:
         entries = req.get("entries")
         deletes = req.get("deletes")
         if entries is None:
@@ -98,42 +95,25 @@ class StdioSession:
             deletes = []
         if not isinstance(entries, list) or not isinstance(deletes, list):
             return {"id": req_id, "ok": False, "code": 400, "error": "bad request"}
-        accepted, rejected = self.store.append_entries(device, entries)
-        delete_accepted, delete_rejected = self.store.apply_deletes(device, deletes)
-        accepted = accepted + delete_accepted
-        rejected = rejected + delete_rejected
-        state = self.store.today_state()
+        raw_date = req.get("date")
+        date = str(raw_date).strip() if raw_date is not None else None
+        if date == "":
+            date = None
+        state, expired = self.store.sync_today(
+            device, date=date, entries=entries, deletes=deletes
+        )
         logger.info(
-            "sync_push device=%s entries=%d deletes=%d accepted=%d rejected=%d",
+            "sync_today device=%s in_entries=%d in_deletes=%d out_entries=%d out_tombstones=%d expired=%s",
             device,
             len(entries),
             len(deletes),
-            len(accepted),
-            len(rejected),
+            len(state["entries"]),
+            len(state["tombstones"]),
+            expired,
         )
-        if rejected:
-            return {
-                "id": req_id,
-                "ok": False,
-                "code": 422,
-                "error": "expired",
-                "data": {"accepted": accepted, "rejected": rejected},
-            }
-        return {
-            "id": req_id,
-            "ok": True,
-            "data": {"accepted": accepted, **state},
-        }
-
-    def _pull(self, req_id, device: str) -> dict:
-        delta = self.store.today_state()
-        logger.info(
-            "sync_pull device=%s entries=%d tombstones=%d",
-            device,
-            len(delta["entries"]),
-            len(delta["tombstones"]),
-        )
-        return {"id": req_id, "ok": True, "data": delta}
+        if expired:
+            return {"id": req_id, "ok": False, "code": 422, "error": "expired"}
+        return {"id": req_id, "ok": True, "data": state}
 
     def _records_list(self, req_id, device: str) -> dict:
         records_dir = self.store.records_dir
@@ -141,6 +121,8 @@ class StdioSession:
         trash_digest = None
         if records_dir and records_dir.is_dir():
             for path in sorted(records_dir.glob("*.md")):
+                if path.stem != "trash" and not _valid_iso_date(path.stem):
+                    continue
                 try:
                     digest = hashlib.sha256(
                         path.read_text(encoding="utf-8").encode("utf-8")
@@ -158,7 +140,7 @@ class StdioSession:
             len(files),
             trash_digest is not None,
         )
-        payload = {"files": files}
+        payload: dict = {"files": files}
         if trash_digest is not None:
             payload["trash"] = trash_digest
         return {"id": req_id, "ok": True, "data": payload}
@@ -181,9 +163,7 @@ class StdioSession:
             content = target.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return {"id": req_id, "ok": False, "code": 500, "error": "read failed"}
-        logger.info(
-            "records_file device=%s name=%s bytes=%d", device, name, len(content)
-        )
+        logger.info("records_file device=%s name=%s bytes=%d", device, name, len(content))
         return {"id": req_id, "ok": True, "data": {"name": name, "content": content}}
 
     def _reports_list(self, req_id, device: str, kind: str) -> dict:
@@ -199,9 +179,7 @@ class StdioSession:
                     "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 }
             )
-        logger.info(
-            "reports_list device=%s kind=%s count=%d", device, kind, len(files)
-        )
+        logger.info("reports_list device=%s kind=%s count=%d", device, kind, len(files))
         return {"id": req_id, "ok": True, "data": {"files": entry}}
 
     def _report_file(self, req_id, device: str, rel: str) -> dict:
@@ -210,9 +188,7 @@ class StdioSession:
         if content is None:
             logger.info("report_read device=%s rel=%s status=404", device, rel)
             return {"id": req_id, "ok": False, "code": 404, "error": "not found"}
-        logger.info(
-            "report_read device=%s rel=%s bytes=%d", device, rel, len(content)
-        )
+        logger.info("report_read device=%s rel=%s bytes=%d", device, rel, len(content))
         return {"id": req_id, "ok": True, "data": {"rel": rel, "content": content}}
 
     def _status(self, req_id, device: str) -> dict:
@@ -234,7 +210,7 @@ class StdioSession:
             },
         }
 
-    # ---------- 单线程请求循环 ----------
+    # ---------- 单线程循环 ----------
 
     @staticmethod
     def _emit(out_stream, obj: dict) -> bool:
@@ -246,7 +222,6 @@ class StdioSession:
             return False
 
     def serve(self, in_stream, out_stream) -> int:
-        """运行单线程 stdio 循环直至 stdin 到达 EOF 或输出管道断开。"""
         if not self._emit(out_stream, {"event": "ready", "version": 1}):
             return 0
         for raw_line in in_stream:
@@ -284,7 +259,7 @@ def serve_stdio(
     in_stream=None,
     out_stream=None,
 ) -> int:
-    """入口：接管协议 stdout（把 sys.stdout 重定向到 stderr 防污染）并运行单线程会话。"""
+    """接管协议 stdout（把 sys.stdout 重定向到 stderr 防污染）并运行单线程会话。"""
     redirect_stdout = out_stream is None
     real_in = in_stream if in_stream is not None else sys.stdin
     real_out = out_stream if out_stream is not None else sys.stdout

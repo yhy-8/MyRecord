@@ -100,11 +100,21 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         }
 
     @patch("server.ai.ai_client._post_json")
-    def test_429_is_rate_limit(self, post):
-        post.side_effect = _http_error(429, "rate limited")
+    def test_429_is_rate_limit_and_closes_http_error(self, post):
+        closed = []
+        err = _http_error(429, "rate limited")
+        orig_close = err.close
+
+        def _track_close():
+            closed.append(True)
+            orig_close()
+
+        err.close = _track_close
+        post.side_effect = err
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertIn(RATE_LIMIT_ERROR_MARKER, response.text)
+        self.assertTrue(closed)
 
     @patch("server.ai.ai_client._post_json")
     def test_401_403_are_config_failure(self, post):

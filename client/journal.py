@@ -309,6 +309,66 @@ def latest_local_entry(date: str) -> dict | None:
     return max(entries, key=lambda e: (e["ts"], e["entry_id"]))
 
 
+def _read_trash_by_id() -> dict[str, dict]:
+    """解析本地单文件垃圾桶 ``Records/trash.md``，返回 ``{entry_id: entry_dict}``。"""
+    path = trash_path()
+    if not path.exists():
+        return {}
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    result: dict[str, dict] = {}
+    matches = list(_BLOCK_START_RE.finditer(content))
+    for i, match in enumerate(matches):
+        start = match.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(content)
+        block_text = content[start:end]
+        if not block_text.lstrip().startswith(ENTRY_MARKER_PREFIX):
+            continue
+        parsed = _parse_entry_block(block_text, "")
+        if parsed is not None:
+            result[parsed["entry_id"]] = parsed
+    return result
+
+
+def today_local_state(date: str | None = None) -> tuple[list[dict], list[dict]]:
+    """读取本地某天（默认今天）的完整状态 ``(entries, deletes)``，供整日 CRDT 状态同步。
+
+    无需额外维护 ``outbox.json``：``Records/<今天>.md`` 与 ``Records/trash.md`` 本身
+    就是全部本地状态的唯一来源。
+    """
+    target_date = date or today_utc8()
+    with file_lock(records_dir() / ".journal.lock"):
+        path = day_path(target_date)
+        if not path.exists():
+            return [], []
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return [], []
+        _, blocks = _split_day_blocks(content, target_date)
+        entries: list[dict] = []
+        raw_tombstones: list[tuple[int, str]] = []
+        for sort_ts, entry_id, block_text in blocks:
+            parsed = _parse_entry_block(block_text, target_date)
+            if parsed is not None:
+                entries.append(parsed)
+            elif block_text.lstrip().startswith(TOMBSTONE_MARKER_PREFIX):
+                raw_tombstones.append((sort_ts, entry_id))
+        deletes: list[dict] = []
+        if raw_tombstones:
+            trash_by_id = _read_trash_by_id()
+            for sort_ts, entry_id in raw_tombstones:
+                body = trash_by_id.get(entry_id)
+                if body is not None:
+                    body = {**body, "date": target_date}
+                else:
+                    body = {"entry_id": entry_id, "date": target_date, "ts": sort_ts}
+                deletes.append({"entry_id": entry_id, "date": target_date, "entry": body})
+        return entries, deletes
+
+
 def _trash_sort_key(entry_id: str):
     # 垃圾桶块按原条目时间排序；正常 id 即毫秒时间戳，裸记录 id 退化为按 id 排。
     return (int(entry_id) if entry_id.isdigit() else 0, entry_id)

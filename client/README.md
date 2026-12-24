@@ -14,13 +14,13 @@ python -m client
 > **全平台通用单文件客户端**见 [.github/workflows/build.yml](../.github/workflows/build.yml)
 > （产物 `MyRecord-client`，含 `MyRecord.pyz` + `config.yaml`）：
 > Windows / Linux / macOS / Android Termux 共用同一个 `MyRecord.pyz`（纯 Python，内置 `pyyaml` 与 `rich`，无需拷贝源码、无需 `pip install`），直接 `python MyRecord.pyz` 或 `./MyRecord.pyz` 运行；
-> `config.yaml`、`outbox.json`、`../Records`、`../AnalysisReports` 均以 `MyRecord.pyz` 同级目录为基准。
+> `config.yaml`、`../Records`、`../AnalysisReports` 均以 `MyRecord.pyz` 同级目录为基准（**不再生成任何 `state.json` 或 `outbox.json` 辅助文件**）。
 
-## 同步模型（纯 SSH stdio 管道）
+## 同步模型（纯 SSH stdio 整日 CRDT 状态同步）
 
-1. **启动即探测并完整同步**：通过本机 `ssh` 拉起服务端 `stdio` 会话，连通后自动冲刷离线队列、拉取今天全量、按 SHA-256 清单对账历史日/垃圾桶与报告。
-2. **运行期间自动同步**：维护**一条常驻 SSH 子进程**（同步一问一答，无服务端主动推送），后台仅 1 个同步线程：启动离线或断线时定时重连并完整对账；在线空闲时零流量，有新记录或离线 `/d` 删除入队时立即推送。输入线程只写本地 + 入队，不阻塞输入。
-3. **只写“今天”（UTC+8，固定非配置项）**：本地离线缓存当天记录；过期未同步条目作废；历史日只读、以云端整文件为准。
+1. **启动即探测并完整同步**：通过本机 `ssh` 拉起服务端 `stdio` 会话，连通后自动执行今天整日 CRDT 合并（`sync_today`）、按 SHA-256 清单对账历史日/垃圾桶与报告。
+2. **运行期间自动同步**：维护**一条常驻 SSH 子进程**（同步一问一答，无服务端主动推送），后台仅 1 个同步线程：启动离线或断线时定时重连并完整对账；在线空闲时零流量，有新记录或离线 `/d` 删除落盘后立即同步今天集合。输入线程只写本地 + 唤醒后台，绝不阻塞输入。
+3. **只写“今天”（UTC+8，固定非配置项）**：本地 `Records/<今天>.md`（与 `trash.md`）即全部本地状态，无需 `outbox.json`；跨零点未同步的旧内容次日由历史日哈希对账自动以云端覆盖作废。
 
 ## 配置
 
@@ -51,7 +51,7 @@ python -m client
 | `config.py` / `config.example.yaml` | SSH 双模式配置（`config`/`direct`）、设备名、数据目录 |
 | `identity.py` | 设备名（本机名或 `/name` 自定义）与毫秒时间戳 `make_entry_id` |
 | `atomic_write.py` / `render.py` / `file_lock.py` | 客户端自带的原子写、日记格式渲染与文件锁 |
-| `journal.py` | 本地日记写入（只今天）、离线删除最新一条、今天增量合并、垃圾桶 |
-| `sync.py` | 常驻 `SSHTransport`（JSON-Lines 管道 + stderr 排障分类）与 `SyncClient` |
+| `journal.py` | 本地日记写入（只今天）、离线删除最新一条、今天整日状态读取与合并、垃圾桶 |
+| `sync.py` | 常驻 `SSHTransport`（JSON-Lines 管道 + stderr 排障分类）与 `SyncClient`（CRDT `sync_today`） |
 | `cli.py` | 交互主循环与 6 个命令路由 |
 | `terminal.py` | 跨平台逐字符 Unicode 感知终端输入 |

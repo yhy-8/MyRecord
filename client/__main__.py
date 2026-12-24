@@ -7,5 +7,10 @@ def main() -> int:
     return run_interactive()
 
 
-if __name__ == "__main__":
+def entrypoint() -> None:
+    """zipapp（`-m client.__main__:entrypoint`）入口：把返回码透传为进程退出码。"""
     raise SystemExit(main())
+
+
+if __name__ == "__main__":
+    entrypoint()

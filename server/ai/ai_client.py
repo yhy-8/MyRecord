@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import settings
+from .. import config as server_config
 
 
 NETWORK_ERROR_MARKER = "网络异常:"
@@ -201,7 +201,7 @@ def _usage_values(data: dict) -> dict[str, int]:
 
 def call_ai(
     prompt: str,
-    model_config: settings.ModelDict,
+    model_config: server_config.ModelDict,
     *,
     structured_output: bool = False,
     thinking: bool | None = None,
@@ -218,7 +218,7 @@ def call_ai(
     api_key = str(model_config.get("api_key") or "").strip()
     if not model_name:
         return AIResponse(f"{CONFIG_ERROR_MARKER} 模型标识为空。", False)
-    if not settings.is_valid_http_url(api_url):
+    if not server_config.is_valid_http_url(api_url):
         return AIResponse(f"{CONFIG_ERROR_MARKER} 模型 api_url 无效。", False)
     if not api_key:
         return AIResponse(f"{CONFIG_ERROR_MARKER} 模型 api_key 为空。", False)
@@ -332,6 +332,11 @@ def call_ai(
                 body_text = raw_err
         except Exception:
             pass
+        finally:
+            try:
+                error.close()
+            except Exception:
+                pass
         error_message = str(error)
         if body_text:
             error_message += f" | {body_text}"
