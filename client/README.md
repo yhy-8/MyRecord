@@ -14,7 +14,7 @@ python -m client
 > **全平台通用单文件客户端**见 [.github/workflows/build.yml](../.github/workflows/build.yml)
 > （产物 `MyRecord-client`，含 `MyRecord.pyz` + `config.yaml`）：
 > Windows / Linux / macOS / Android Termux 共用同一个 `MyRecord.pyz`（纯 Python，内置 `pyyaml` 与 `rich`，无需拷贝源码、无需 `pip install`），直接 `python MyRecord.pyz` 或 `./MyRecord.pyz` 运行；
-> `config.yaml`、`state.json`、`outbox.json`、`../Records`、`../AnalysisReports` 均以 `MyRecord.pyz` 同级目录为基准。
+> `config.yaml`、`outbox.json`、`../Records`、`../AnalysisReports` 均以 `MyRecord.pyz` 同级目录为基准。
 
 ## 同步模型（纯 SSH stdio 管道）
 
@@ -28,7 +28,7 @@ python -m client
 
 - **`mode: "config"`**：复用本地 `~/.ssh/config`，只需填写 `ssh.config.host`（主机别名）与 `ssh.remote_dir`。
 - **`mode: "direct"`**：强制 `-F none` 不依赖 `~/.ssh/config`，显式填写 `ssh.direct.{host, port, user, identity}` 与 `ssh.remote_dir`。
-- **`ssh.remote_dir`**：服务器上**实际的服务所在文件夹**路径（即包含 `main.py` 的目录，默认叫 `server`，若被重命名则填实际目录）。
+- **`ssh.remote_dir`**：服务器上**实际的服务所在目录**路径（存放 `MyRecord-server.pyz` 或源码 `main.py` 的文件夹，如 `/home/myrecord`；单文件部署支持任意目录名，也可直接填 `MyRecord-server.pyz` 路径）。
 
 ## 命令（共 6 个）
 

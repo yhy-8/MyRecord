@@ -1,10 +1,4 @@
-"""stdio 同步变更令牌语义测试（令牌 = 今天文件 sha256）。
-
-设计基线 §4：变更令牌不筛选数据：
-- pull 始终返回「今天」全量；
-- push 直接返回今天全量与最新 sha256 令牌；
-- entries / deletes 非列表返回 400。
-"""
+"""stdio 同步协议语义测试：pull/push 始终返回「今天」全量（无遗留 token 字段）。"""
 
 import datetime
 import tempfile
@@ -23,7 +17,7 @@ def _ts(hour):
     )
 
 
-class StdioTokenSemanticsTest(unittest.TestCase):
+class StdioSyncProtocolTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self._tmp.name) / "Records")
@@ -37,18 +31,18 @@ class StdioTokenSemanticsTest(unittest.TestCase):
             {"id": 1, "op": "push", "device": "ver-test", "entries": [entry]}
         )
 
-    def test_pull_always_returns_full_today(self):
+    def test_pull_always_returns_full_today_without_legacy_token(self):
         self._push({"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"})
         r1 = self.session.handle_request({"id": 2, "op": "pull", "device": "ver-test"})
         self.assertTrue(r1["ok"])
         self.assertEqual(["a-1"], [e["entry_id"] for e in r1["data"]["entries"]])
-        self.assertEqual(self.store.today_state()["token"], r1["data"]["token"])
-        self.assertEqual(64, len(r1["data"]["token"]))
+        self.assertNotIn("token", r1["data"])
 
     def test_push_returns_full_gap_free_today_state(self):
         self._push({"entry_id": "a-1", "date": today_utc8(), "ts": _ts(8), "text": "x"})
         r = self._push({"entry_id": "b-1", "date": today_utc8(), "ts": _ts(9), "text": "y"})
         self.assertTrue(r["ok"])
+        self.assertNotIn("token", r["data"])
         appeared = {e["entry_id"] for e in r["data"]["entries"]}
         self.assertEqual({"a-1", "b-1"}, appeared)
 

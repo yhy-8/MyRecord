@@ -118,11 +118,42 @@ class SSHCommandBuilderTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             build_ssh_command({"mode": "bogus", "remote_dir": "/srv"})
 
-    def test_remote_command_handles_renamed_service_dir_and_quoting(self):
+    def test_remote_command_prefers_server_pyz_and_falls_back_to_source(self):
         cmd = build_remote_command("/opt/my record's dir")
+        self.assertIn('if [ -f "$d" ]; then exec python3 "$d" stdio; fi;', cmd)
+        self.assertIn('if [ -f "$d/MyRecord-server.pyz" ]; then exec python3 "$d/MyRecord-server.pyz" stdio; fi;', cmd)
         self.assertIn('pkg=$(basename -- "$d")', cmd)
         self.assertIn('-m "$pkg.main" stdio', cmd)
         self.assertIn(".venv/bin/python", cmd)
+
+    def test_remote_command_executes_real_pyz_in_hyphenated_dir_on_posix(self):
+        """在 POSIX 下验证带连字符目录中的单文件 MyRecord-server.pyz 能通过 build_remote_command 拉起 stdio 并 ping 通。"""
+        if sys.platform == "win32":
+            self.skipTest("仅在 POSIX 上用 /bin/sh 验证远端命令")
+        import shutil
+        import zipapp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            shutil.copytree(
+                Path(__file__).resolve().parent.parent / "server",
+                stage / "server",
+                ignore=shutil.ignore_patterns("__pycache__", "data", "config.yaml", ".venv", "backups"),
+            )
+            srv_dir = Path(tmp) / "my-record-srv"
+            srv_dir.mkdir()
+            pyz = srv_dir / "MyRecord-server.pyz"
+            zipapp.create_archive(stage, pyz, main="server.__main__:main")
+
+            # 目录路径与直接指向 .pyz 两种 remote_dir 写法都应成功
+            for target in (str(srv_dir), str(pyz)):
+                remote_cmd = build_remote_command(target)
+                transport = SSHTransport(lambda cmd=remote_cmd: (["/bin/sh", "-c", cmd], "sh", "sh"))
+                try:
+                    resp = transport.request("ping", timeout=5.0)
+                    self.assertTrue(resp["ok"])
+                finally:
+                    transport.close()
 
     def test_remote_command_executes_real_renamed_service_dir_on_posix(self):
         """在 POSIX 下用真实 /bin/sh 验证重命名后的服务文件夹能通过 build_remote_command 拉起 stdio 并 ping 通。"""
@@ -253,7 +284,6 @@ class SyncClientEdgeBase(unittest.TestCase):
         state.mkdir(parents=True, exist_ok=True)
         self.config = _cfg(records, analysis)
         self.patches = [
-            patch.object(sync, "_state_path", return_value=state / "state.json"),
             patch.object(sync, "_outbox_path", return_value=state / "outbox.json"),
             patch.object(client_config, "load", return_value=self.config),
             patch.object(client_identity, "device_name", return_value="edge-host"),
@@ -291,7 +321,7 @@ class SendPendingTests(SyncClientEdgeBase):
         result = self.client.send_pending()
         self.assertEqual(["a"], result.get("rejected"))
         self.assertEqual(["b"], [e["entry_id"] for e in sync._load_outbox()])
-        self.assertEqual("", sync._read_state())
+        self.assertNotIn("token", result)
 
     def test_send_pending_500_raises_and_keeps_outbox(self):
         sync._save_outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
@@ -308,11 +338,10 @@ class SendPendingTests(SyncClientEdgeBase):
         sync._save_outbox([{"entry_id": "a", "date": _TODAY, "text": "x"}])
         self.client._call_raw = lambda op, payload=None: {
             "ok": True,
-            "data": {"accepted": ["a"], "token": "hash1", "entries": [], "tombstones": []},
+            "data": {"accepted": ["a"], "entries": [], "tombstones": []},
         }
         self.client.send_pending()
         self.assertEqual([], sync._load_outbox())
-        self.assertEqual("hash1", sync._read_state())
 
 
 class EnqueueNonBlockingTests(SyncClientEdgeBase):
@@ -324,14 +353,16 @@ class EnqueueNonBlockingTests(SyncClientEdgeBase):
         self.assertEqual(["a"], [e["entry_id"] for e in sync._load_outbox()])
         self.assertTrue(self.client._outbox_event.is_set())
 
-    def test_flush_pending_loop_sends_queued_entry(self):
+    def test_background_sync_loop_sends_queued_entry(self):
         self.client._call_raw = lambda op, payload=None: {
             "ok": True,
-            "data": {"accepted": ["a"], "token": "hash1", "entries": [], "tombstones": []},
+            "data": {"accepted": ["a"], "entries": [], "tombstones": []},
         }
         self.client.enqueue({"entry_id": "a", "date": _TODAY, "ts": 1, "tag": "", "text": "x"})
         thread = threading.Thread(
-            target=self.client.flush_pending_loop, kwargs={"interval": 0.02}, daemon=True
+            target=self.client.background_sync_loop,
+            kwargs={"initial_synced": True, "interval": 0.02},
+            daemon=True,
         )
         thread.start()
         for _ in range(200):
@@ -355,7 +386,7 @@ class OutboxDeleteTests(SyncClientEdgeBase):
 
         def fake_raw(op, payload=None):
             seen["payload"] = payload
-            return {"ok": True, "data": {"accepted": ["d1"], "token": "h1", "entries": [], "tombstones": []}}
+            return {"ok": True, "data": {"accepted": ["d1"], "entries": [], "tombstones": []}}
 
         self.client._call_raw = fake_raw
         self.client.enqueue_delete({"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"})

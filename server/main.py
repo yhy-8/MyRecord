@@ -1,18 +1,21 @@
-"""服务端 CLI：后台 AI/备份常驻（run）、SSH stdio 同步会话（stdio）、导入、手动报告、一键部署。
+"""服务端 CLI：后台 AI/备份常驻（run）、SSH stdio 同步会话（stdio）、备份、导入、手动报告、一键部署。
 
 服务端不监听任何网络端口，不做 TLS/Token 鉴权；数据同步完全由客户端通过 SSH 调起
-`stdio` 子命令走 stdin/stdout JSON-Lines 完成。
+`stdio` 子命令走 stdin/stdout JSON-Lines 完成。支持单文件 zipapp（MyRecord-server.pyz，
+零 `.venv`、零额外依赖）与源码目录两种运行形态。
 """
 
 import argparse
 import datetime
 import os
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 from . import config
+from .hub import backup as hub_backup
 from .hub import stdio as hub_stdio
 from .hub.atomic_write import atomic_write
 from .hub.store import Store
@@ -78,7 +81,6 @@ def _command_run(args: argparse.Namespace) -> int:
 
     from .ai import analysis as ai_analysis
     from .ai import logging_config as ai_logging
-    from .hub import backup as hub_backup
 
     ai_logging.configure_logging()
     ai_analysis._purge_empty_placeholder_days()
@@ -168,26 +170,39 @@ def _command_report(args: argparse.Namespace) -> int:
     return 1
 
 
+def _command_backup(args: argparse.Namespace) -> int:
+    """手动把整个数据目录打包为 gzip tar 快照并只保留最近 N 份。"""
+    cfg = config.load()
+    data_dir = Path(cfg["server"]["data_dir"])
+    backup_dir = Path(args.dir) if getattr(args, "dir", None) else None
+    keep = int(getattr(args, "keep", hub_backup.DEFAULT_KEEP) or hub_backup.DEFAULT_KEEP)
+    try:
+        archive = hub_backup.create_backup(data_dir, backup_dir, keep=keep)
+    except FileNotFoundError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    except Exception as error:
+        print(f"备份失败: {error}", file=sys.stderr)
+        return 1
+    print(f"已备份: {archive}（保留最近 {max(1, keep)} 份）")
+    return 0
+
+
 _SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/myrecord-server.service")
 
 
-def _deploy_dir() -> Path:
-    """部署文件所在目录（server/deploy：backup.sh、systemd 单元模板）。"""
-    return Path(__file__).resolve().parent / "deploy"
-
-
 def _package_dir() -> Path:
-    """当前服务端实际所在文件夹（默认 server/，重命名后自动跟随）。"""
-    return _deploy_dir().parent
+    """源码模式下服务端包所在目录（默认 server/，重命名后自动跟随）。"""
+    return Path(__file__).resolve().parent
 
 
 def _venv_dir() -> Path:
-    """服务端虚拟环境目录：<服务文件夹>/.venv（随包位置推导，支持服务文件夹改名）。"""
+    """源码模式虚拟环境目录：<服务文件夹>/.venv（单文件 zipapp 模式不使用）。"""
     return _package_dir() / ".venv"
 
 
 def _venv_python() -> Path:
-    """服务端虚拟环境中的 python 解释器（Linux 下位于 .venv/bin/python）。"""
+    """源码模式虚拟环境中的 python 解释器（Linux 下位于 .venv/bin/python）。"""
     return _venv_dir() / "bin" / "python"
 
 
@@ -197,8 +212,13 @@ def _running_in_venv(venv_dir: Path) -> bool:
 
 
 def _package_name() -> str:
-    """当前服务包实际文件夹名，即 `python -m <名称>.main` 所用的包名。"""
+    """源码模式下服务包实际文件夹名，即 `python -m <名称>.main` 所用的包名。"""
     return _package_dir().name
+
+
+def _systemd_arg(path: str | Path) -> str:
+    text = Path(path).as_posix()
+    return f'"{text}"' if " " in text else text
 
 
 def _resolve_deploy_user(explicit_user: str = "") -> str:
@@ -237,8 +257,18 @@ def _chown_tree(path: Path, user: str) -> None:
                 pass
 
 
-def _render_systemd(interpreter: str, project_root: Path, *, user: str = "root") -> str:
+def _render_systemd(
+    interpreter: str,
+    workdir: Path,
+    *,
+    user: str = "root",
+    zipapp: Path | None = None,
+) -> str:
     """渲染 systemd 单元：仅运行后台 AI 调度与每周自动备份（无网络端口监听）。"""
+    if zipapp is not None:
+        exec_start = f"{_systemd_arg(interpreter)} {_systemd_arg(zipapp)} run"
+    else:
+        exec_start = f"{_systemd_arg(interpreter)} -m {_package_name()}.main run"
     return (
         "[Unit]\n"
         "Description=MyRecord server scheduler (AI reports + weekly backup)\n"
@@ -247,8 +277,8 @@ def _render_systemd(interpreter: str, project_root: Path, *, user: str = "root")
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={Path(interpreter).as_posix()} -m {_package_name()}.main run\n"
-        f"WorkingDirectory={project_root.as_posix()}\n"
+        f"ExecStart={exec_start}\n"
+        f"WorkingDirectory={workdir.as_posix()}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
         f"User={user}\n"
@@ -270,17 +300,82 @@ def _api_config_status(raw: dict) -> str:
     return f"模型 {name} 已配置 api_key，AI 可用"
 
 
+def _deploy_zipapp(args: argparse.Namespace, archive: Path) -> int:
+    """单文件 zipapp 一键部署：零 `.venv`、零 `pip`、无目录名限制。"""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        print(
+            f"[!] 需要 root 权限：请用 sudo 运行，例如：sudo python3 {archive} deploy",
+            file=sys.stderr,
+        )
+        return 2
+    service_user = _resolve_deploy_user(getattr(args, "user", ""))
+    service_home = archive.parent
+    config_missing = not config.config_path().is_file()
+    if config_missing:
+        print("[!] 未找到服务端 config.yaml：服务将以默认配置运行（无 AI 能力）。")
+        print(f"    请在 {service_home} 下创建 config.yaml 并填入 model.api_key。")
+    cfg = config.load()
+    data_dir = Path(cfg["server"]["data_dir"])
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if service_user != "root":
+        _chown_tree(data_dir, service_user)
+        backup_dir = hub_backup.default_backup_dir()
+        if backup_dir.exists():
+            _chown_tree(backup_dir, service_user)
+    server_dest = _SYSTEMD_UNIT_PATH
+    server_dest.parent.mkdir(parents=True, exist_ok=True)
+    redeployed = server_dest.exists()
+    if redeployed:
+        print("检测到已部署的同名服务：先关停旧服务，再覆盖新单元并重新启动。")
+        subprocess.run(["systemctl", "stop", "myrecord-server"], check=False)
+    server_dest.write_text(
+        _render_systemd(sys.executable, service_home, user=service_user, zipapp=archive),
+        encoding="utf-8",
+    )
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "start", "myrecord-server"], check=True)
+    api_status = _api_config_status(cfg.get("raw"))
+    print("\n================ 部署完成 ================")
+    print(f"· 运行形态 ：单文件 zipapp {archive.as_posix()}（无需 .venv / pip）")
+    print(f"· 服务目录 ：{service_home.as_posix()}")
+    print("  （客户端 client/config.yaml 的 ssh.remote_dir 请填写此路径）")
+    print(f"· 运行用户 ：{service_user}（请使用同一用户通过 SSH 连接同步）")
+    print(f"· API 配置 ：{api_status}")
+    print(
+        f"· 服务部署 ：已{'覆盖并重新启动' if redeployed else '写入并启动'} "
+        "myrecord-server（全机仅此 1 个后台服务，无端口监听，不启用开机自启动）"
+    )
+    print("· 数据备份 ：每周自动备份已内置（Python 标准库 tarfile，默认备份到 backups/，")
+    print(f"  保留最近 7 份；手动备份可执行 python3 {archive.as_posix()} backup）")
+    if (service_home / ".venv").exists():
+        print(
+            f"· 清理提示 ：检测到旧虚拟环境 {(service_home / '.venv').as_posix()}，"
+            "单文件模式已不再需要，可按需删除。"
+        )
+    if config_missing:
+        print("· 配置提醒 ：未找到 config.yaml，服务以默认配置（无 AI）运行；")
+        print("  写入 config.yaml 并填入 model.api_key 后 restart 即可。")
+    return 0
+
+
 def _command_deploy(args: argparse.Namespace) -> int:
     """一键安装并启动 systemd 后台调度服务（需 root，仅 Linux）。
 
     服务端只挂这 1 个后台服务，不暴露任何网络端口、不做任何 SSH 配置；客户端通过 SSH
     直接拉起本目录下的 `stdio` 子命令同步数据。
+    - 单文件 MyRecord-server.pyz：零 `.venv` 直接注册 systemd 并启动；
+    - 源码目录：自建 `<服务文件夹>/.venv` 并安装唯一依赖 `pyyaml` 后注册启动。
     """
+    archive = config.zipapp_path()
+    if archive is not None:
+        return _deploy_zipapp(args, archive)
+
     pkg = _package_name()
     if not pkg.isidentifier():
         print(
             f"[!] 服务目录名 `{pkg}` 不是合法的 Python 包名（例如不能含连字符 `-` 或空格）。\n"
-            "    请改用字母/数字/下划线命名（如 myrecord_server）后再执行 deploy。",
+            "    请改用字母/数字/下划线命名（如 myrecord_server）后再执行 deploy，\n"
+            "    或改用单文件 MyRecord-server.pyz（无目录名限制）。",
             file=sys.stderr,
         )
         return 2
@@ -291,9 +386,13 @@ def _command_deploy(args: argparse.Namespace) -> int:
         )
         return 2
     service_user = _resolve_deploy_user(getattr(args, "user", ""))
+    clean_venv = bool(getattr(args, "clean_venv", False))
     venv_dir = _venv_dir()
     venv_py = _venv_python()
     if not _running_in_venv(venv_dir):
+        if clean_venv and venv_dir.exists():
+            print(f"正在清理旧虚拟环境 {venv_dir} ...")
+            shutil.rmtree(venv_dir)
         venv_created_here = not venv_py.is_file()
         if venv_created_here:
             print(f"正在创建虚拟环境 {venv_dir} ...")
@@ -304,6 +403,9 @@ def _command_deploy(args: argparse.Namespace) -> int:
         if getattr(args, "user", ""):
             reexec += ["--user", str(args.user)]
         return subprocess.run(reexec, check=False).returncode
+    if clean_venv:
+        print("[!] 当前正运行在 .venv 内部，无法就地清空；请用系统 python3 执行 --clean-venv。", file=sys.stderr)
+        return 2
     venv_created = os.environ.get("_MYRECORD_DEPLOY_VENV_CREATED", "") == "1"
     if not venv_py.is_file():
         print(f"正在创建虚拟环境 {venv_dir} ...")
@@ -350,8 +452,8 @@ def _command_deploy(args: argparse.Namespace) -> int:
         f"· 服务部署 ：已{'覆盖并重新启动' if redeployed else '写入并启动'} "
         "myrecord-server（全机仅此 1 个后台服务，无端口监听，不启用开机自启动）"
     )
-    print("· 数据备份 ：每周自动备份已内置（距上次满 7 天即作为子进程执行 backup.sh；")
-    print("  备份到 backups/，保留最近 7 份；也可手动/定时直接运行 deploy/backup.sh）")
+    print("· 数据备份 ：每周自动备份已内置（Python 标准库 tarfile，默认备份到 backups/，")
+    print(f"  保留最近 7 份；手动备份可执行 {venv_py.as_posix()} -m {pkg}.main backup）")
     if config_missing:
         print("· 配置提醒 ：未找到 config.yaml，服务以默认配置（无 AI）运行；")
         print("  复制 config.example.yaml 为 config.yaml 并填入 model.api_key 后 restart 即可。")
@@ -363,6 +465,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("run", help="启动后台 AI 调度与自动备份（无网络监听）")
     sub.add_parser("stdio", help="通过 stdin/stdout 运行 SSH 同步会话")
+    bak = sub.add_parser("backup", help="立即打包备份整个 data 目录（内置 tarfile）")
+    bak.add_argument("--dir", default=None, help="备份输出目录（默认：<服务目录>/backups）")
+    bak.add_argument(
+        "--keep",
+        type=int,
+        default=hub_backup.DEFAULT_KEEP,
+        help=f"最多保留的历史备份份数（默认：{hub_backup.DEFAULT_KEEP}）",
+    )
     imp = sub.add_parser("import", help="导入 Records 目录")
     imp.add_argument("--records", required=True)
     rep = sub.add_parser("report", help="手动生成周报/月报（同一流程，直接覆盖）")
@@ -378,6 +488,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="",
         help="指定 systemd 服务运行用户（默认沿用 SUDO_USER，无则 root；应与 SSH 登录用户一致）",
     )
+    dep.add_argument(
+        "--clean-venv",
+        action="store_true",
+        help="源码部署时先清空旧 .venv 再重建（单文件 zipapp 模式无需虚拟环境）",
+    )
     return parser.parse_args(argv)
 
 
@@ -388,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         return _command_run(args)
     if command == "stdio":
         return _command_stdio(args)
+    if command == "backup":
+        return _command_backup(args)
     if command == "import":
         return _command_import(args)
     if command == "report":

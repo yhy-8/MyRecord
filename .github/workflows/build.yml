@@ -1,11 +1,11 @@
-name: Build Client
+name: Build Release
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  build-client:
+  build:
     runs-on: ubuntu-22.04
     env:
       PYTHONUTF8: "1"
@@ -27,31 +27,78 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       # 全平台通用单文件客户端（Windows / Linux / macOS / Android Termux 共用同一个 MyRecord.pyz）：
-      # 客户端仅依赖纯 Python 包（pyyaml 纯 Python 版 + rich），打成 PEP 441 zipapp；
-      # 无需在目标机器拷贝源码或 pip install，直接 `python MyRecord.pyz` 或 `./MyRecord.pyz` 运行，
-      # 配置/状态/数据均以 MyRecord.pyz 同级目录为基准。
-      - name: Build universal MyRecord.pyz
+      # 仅依赖纯 Python 包（pyyaml + rich），无需在目标机器拷贝源码或 pip install。
+      - name: Build universal MyRecord.pyz (client)
         run: |
-          mkdir -p build_pyz dist
-          pip install --no-compile --target build_pyz -r client/requirements.txt
-          find build_pyz -type f \( -name '*.so' -o -name '*.pyd' -o -name '*.dylib' \) -delete
-          find build_pyz -type d \( -name '*.dist-info' -o -name '__pycache__' \) -exec rm -rf {} +
-          cp -r client build_pyz/client
-          find build_pyz/client -type d -name '__pycache__' -exec rm -rf {} +
-          rm -f build_pyz/client/config.yaml build_pyz/client/state.json build_pyz/client/outbox.json
-          python -m zipapp build_pyz \
+          mkdir -p build_client dist/client
+          pip install --no-compile --target build_client -r client/requirements.txt
+          find build_client -type f \( -name '*.so' -o -name '*.pyd' -o -name '*.dylib' \) -delete
+          find build_client -type d \( -name '*.dist-info' -o -name '__pycache__' \) -exec rm -rf {} +
+          cp -r client build_client/client
+          find build_client/client -type d -name '__pycache__' -exec rm -rf {} +
+          rm -f build_client/client/config.yaml build_client/client/state.json build_client/client/outbox.json
+          python -m zipapp build_client \
             -m "client.__main__:main" \
             -p "/usr/bin/env python3" \
             -c \
-            -o dist/MyRecord.pyz
-          chmod +x dist/MyRecord.pyz
-          cp client/config.example.yaml dist/config.yaml
+            -o dist/client/MyRecord.pyz
+          chmod +x dist/client/MyRecord.pyz
+          cp client/config.example.yaml dist/client/config.yaml
           # 隔离冒烟验证：不依赖源码目录与外部 site-packages
-          python -I dist/MyRecord.pyz </dev/null
-          ls -lh dist/
+          python -I dist/client/MyRecord.pyz </dev/null
+          ls -lh dist/client/
 
-      - name: Upload artifact
+      # 单文件服务端（MyRecord-server.pyz，零 .venv / 零外部 HTTPS 库 / 内置 tarfile 备份）：
+      # 仅依赖纯 Python 版 pyyaml，HTTP 与备份均使用标准库。
+      - name: Build universal MyRecord-server.pyz (server)
+        run: |
+          mkdir -p build_server dist/server
+          pip install --no-compile --target build_server -r server/requirements.txt
+          find build_server -type f \( -name '*.so' -o -name '*.pyd' -o -name '*.dylib' \) -delete
+          find build_server -type d \( -name '*.dist-info' -o -name '__pycache__' \) -exec rm -rf {} +
+          cp -r server build_server/server
+          find build_server/server -type d -name '__pycache__' -exec rm -rf {} +
+          rm -rf build_server/server/data build_server/server/.venv build_server/server/backups
+          rm -f build_server/server/config.yaml
+          python -m zipapp build_server \
+            -m "server.__main__:main" \
+            -p "/usr/bin/env python3" \
+            -c \
+            -o dist/server/MyRecord-server.pyz
+          chmod +x dist/server/MyRecord-server.pyz
+          cp server/config.example.yaml dist/server/config.yaml
+          # 隔离冒烟验证：在临时目录中无外部 site-packages 验证 --help / stdio / backup
+          python -I - <<'PY'
+          import json, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as tmp:
+              home = Path(tmp) / "my-record-srv"
+              home.mkdir()
+              pyz = home / "MyRecord-server.pyz"
+              shutil.copy2("dist/server/MyRecord-server.pyz", pyz)
+              subprocess.run([sys.executable, "-I", str(pyz), "--help"], check=True, stdout=subprocess.DEVNULL)
+              res = subprocess.run(
+                  [sys.executable, "-I", str(pyz), "stdio"],
+                  input=json.dumps({"id": 1, "op": "ping", "device": "ci"}) + "\n",
+                  capture_output=True, text=True, check=True,
+              )
+              frames = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+              assert frames[0]["event"] == "ready", frames
+              assert frames[1]["ok"] is True, frames
+              assert (home / "data" / "Records").is_dir()
+              subprocess.run([sys.executable, "-I", str(pyz), "backup"], check=True)
+              assert list((home / "backups").glob("MyRecord-data-*.tar.gz"))
+          PY
+          ls -lh dist/server/
+
+      - name: Upload client artifact
         uses: actions/upload-artifact@v4
         with:
           name: MyRecord-client
-          path: dist/
+          path: dist/client/
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyRecord-server
+          path: dist/server/

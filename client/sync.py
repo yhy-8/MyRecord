@@ -45,29 +45,8 @@ class _ConnectionBrokenError(SyncError):
     """内部标记：已有 SSH 管道意外断开/EOF（区别于超时或协议错误）。"""
 
 
-def _state_path() -> Path:
-    return config.config_path().parent / "state.json"
-
-
 def _outbox_path() -> Path:
     return config.config_path().parent / "outbox.json"
-
-
-def _read_state() -> str:
-    """读取本地“已见到的变更令牌”（今天文件的 sha256）；缺失/损坏回退空串。"""
-    path = _state_path()
-    if not path.exists():
-        return ""
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return ""
-    token = value.get("token", "") if isinstance(value, dict) else ""
-    return token if isinstance(token, str) else ""
-
-
-def _save_state(token: str) -> None:
-    atomic_write(_state_path(), json.dumps({"token": token}))
 
 
 def _save_outbox(entries: list[dict], deletes: list[dict] | None = None) -> None:
@@ -117,10 +96,12 @@ def _validate_ssh_token(value: str, label: str, *, forbid_at: bool = False) -> s
 
 
 def build_remote_command(remote_dir: str) -> str:
-    """构造在远端执行的 POSIX sh 命令：定位服务端实际文件夹并启动 ``stdio`` 子命令。
+    """构造在远端执行的 POSIX sh 命令：定位服务端并启动 ``stdio`` 子命令。
 
-    ``remote_dir`` 为服务器上实际的服务所在文件夹（包含 ``main.py``，默认名为 ``server``，
-    支持重命名）；若指向其父目录（包含 ``server/main.py``）也兼容回退。
+    按以下顺序自动匹配（零额外配置，同时兼容单文件 zipapp 与源码目录）：
+    1. ``remote_dir`` 直接指向单文件 ``MyRecord-server.pyz``；
+    2. ``remote_dir`` 目录内包含 ``MyRecord-server.pyz``（推荐单文件部署，无目录名限制、无需 `.venv`）；
+    3. 源码服务目录（含 ``main.py``，或指向包含 ``server/main.py`` 的父目录）。
     """
     raw = str(remote_dir or "").strip()
     if not raw:
@@ -135,6 +116,8 @@ def build_remote_command(remote_dir: str) -> str:
         dir_expr = shlex.quote(raw)
     return (
         f"d={dir_expr}; "
+        'if [ -f "$d" ]; then exec python3 "$d" stdio; fi; '
+        'if [ -f "$d/MyRecord-server.pyz" ]; then exec python3 "$d/MyRecord-server.pyz" stdio; fi; '
         '[ ! -f "$d/main.py" ] && [ -f "$d/server/main.py" ] && d="$d/server"; '
         'd=$(cd -- "$d" && pwd) || exit 1; '
         'cd -- "$(dirname -- "$d")" || exit 1; '
@@ -574,9 +557,7 @@ class SyncClient:
     def _apply_delta(self, delta: dict) -> None:
         entries = delta.get("entries", []) or []
         tombstones = delta.get("tombstones", []) or []
-        with file_lock(_state_path()):
-            journal.apply_delta(entries, tombstones)
-            _save_state(str(delta.get("token", _read_state())))
+        journal.apply_delta(entries, tombstones)
 
     # ---------- push / 离线队列（含离线删除） ----------
 
@@ -667,10 +648,6 @@ class SyncClient:
                 logger.debug("background_push_failed error=%s", error)
                 synced = False
 
-    def flush_pending_loop(self, interval: float = 5.0) -> None:
-        """兼容入口：等价于从已同步态启动后台推送循环。"""
-        self.background_sync_loop(initial_synced=True, interval=interval)
-
     def push_new(self, entry: dict) -> None:
         """先把条目写入 outbox，再尝试立即 push。离线则留在队列。"""
         self._store_in_outbox(entry)
@@ -692,7 +669,6 @@ class SyncClient:
             if not pending and not pending_deletes:
                 return {
                     "accepted": [],
-                    "token": _read_state(),
                     "entries": [],
                     "tombstones": [],
                 }
@@ -718,7 +694,6 @@ class SyncClient:
         if code == 422:
             return {
                 "accepted": sorted(accepted),
-                "token": _read_state(),
                 "entries": [],
                 "tombstones": [],
                 "rejected": sorted(rejected),
@@ -744,9 +719,6 @@ class SyncClient:
         """拉取“今天”全量条目与墓碑，合并进本地“今天”文件。"""
         delta = self._call("pull")
         self._apply_delta(delta)
-
-    def pull(self) -> None:
-        self.reconcile()
 
     # ---------- 历史日与垃圾桶整文件校验 ----------
 

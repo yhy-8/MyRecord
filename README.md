@@ -21,21 +21,23 @@ MyRecord 是一个**本地优先、多设备云端同步**的个人记录与周�
 
 ## 快速开始
 
-服务端（详见 [`server/README.md`](./server/README.md)）：
+两端均由 GitHub Actions 产出**单文件 zipapp**（无需拷贝源码、无需 `.venv` / `pip install`）：
+
+服务端（`MyRecord-server.pyz`，详见 [`server/README.md`](./server/README.md)）：
 
 ```bash
-cp server/config.example.yaml server/config.yaml   # 填入单一 model.api_key
-sudo python -m server.main deploy                  # 建 venv + 装依赖 + 启动后台 AI/备份 systemd
+# 下载 MyRecord-server 产物（MyRecord-server.pyz + config.yaml）放到任意目录（如 /home/myrecord）
+# 编辑 config.yaml 填入单一 model.api_key
+sudo python3 /home/myrecord/MyRecord-server.pyz deploy   # 一键写入并启动单个后台 systemd（零 .venv）
 ```
 
-> 服务端无需任何额外 SSH 配置、不暴露任何端口。部署摘要会打印服务端实际所在目录（`remote_dir`），填入客户端即可。
+> 服务端无需任何额外 SSH 配置、不暴露任何端口。部署摘要会打印服务目录路径（`remote_dir`），填入客户端即可。
 
-客户端（详见 [`client/README.md`](./client/README.md)）：
+客户端（`MyRecord.pyz`，全平台通用：Windows / Linux / macOS / Termux，详见 [`client/README.md`](./client/README.md)）：
 
 ```bash
-pip install -r client/requirements.txt
-cp client/config.example.yaml client/config.yaml   # 选择 mode: config（复用 ~/.ssh/config）或 direct（直填主机/私钥），并填 remote_dir
-python -m client
+# 下载 MyRecord-client 产物（MyRecord.pyz + config.yaml），按需选 config 或 direct 模式并填 remote_dir
+python3 MyRecord.pyz
 ```
 
 ## 数据与安全（要点）

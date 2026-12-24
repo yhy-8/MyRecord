@@ -1,26 +1,10 @@
 """OpenAI-compatible model request and audit telemetry tests."""
 
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from server.ai import ai_client
-
-
-class FakeResponse:
-    def __init__(self, data):
-        self.data = data
-        self.status_code = 200
-        self.text = ""
-        self.response = None
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise ai_client.requests.HTTPError(
-                str(self.status_code), response=self
-            )
-
-    def json(self):
-        return self.data
 
 
 class JournalAITests(unittest.TestCase):
@@ -32,98 +16,92 @@ class JournalAITests(unittest.TestCase):
             "api_key": "secret",
         }
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_returns_complete_openai_compatible_response(self, post):
-        post.return_value = FakeResponse(
-            {
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "最终回答"},
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 20,
-                    "total_tokens": 120,
-                    "prompt_tokens_details": {"cached_tokens": 80},
-                },
-            }
-        )
+        post.return_value = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "最终回答"},
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 80},
+            },
+        }
 
         response = ai_client.call_ai("问题", self.model)
         answer, success = response
 
         self.assertTrue(success)
         self.assertEqual("最终回答", answer)
-        payload = post.call_args.kwargs["json"]
+        payload = post.call_args.kwargs["payload"]
         self.assertEqual("test-model-id", payload["model"])
         self.assertNotIn("tools", payload)
         self.assertEqual(120, response.telemetry["usage"]["total_tokens"])
         self.assertEqual(80, response.telemetry["usage"]["cached_tokens"])
         self.assertEqual(1, response.telemetry["http_attempts"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_reads_deepseek_cache_hit_and_miss_usage(self, post):
-        post.return_value = FakeResponse(
-            {
-                "choices": [
-                    {"message": {"role": "assistant", "content": "最终回答"}}
-                ],
-                "usage": {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 20,
-                    "total_tokens": 120,
-                    "prompt_cache_hit_tokens": 70,
-                    "prompt_cache_miss_tokens": 30,
-                },
-            }
-        )
+        post.return_value = {
+            "choices": [
+                {"message": {"role": "assistant", "content": "最终回答"}}
+            ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_cache_hit_tokens": 70,
+                "prompt_cache_miss_tokens": 30,
+            },
+        }
 
         response = ai_client.call_ai("问题", self.model)
 
         self.assertEqual(70, response.telemetry["usage"]["cached_tokens"])
         self.assertEqual(30, response.telemetry["usage"]["cache_miss_tokens"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_malformed_usage_does_not_discard_valid_content(self, post):
-        post.return_value = FakeResponse(
-            {
-                "choices": [
-                    {"message": {"role": "assistant", "content": "最终回答"}}
-                ],
-                "usage": {
-                    "prompt_tokens": "invalid",
-                    "total_tokens": None,
-                    "prompt_tokens_details": "invalid",
-                },
-            }
-        )
+        post.return_value = {
+            "choices": [
+                {"message": {"role": "assistant", "content": "最终回答"}}
+            ],
+            "usage": {
+                "prompt_tokens": "invalid",
+                "total_tokens": None,
+                "prompt_tokens_details": "invalid",
+            },
+        }
 
         response = ai_client.call_ai("问题", self.model)
 
         self.assertTrue(response.success)
         self.assertEqual(0, response.telemetry["usage"]["prompt_tokens"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_structured_output_uses_configured_json_mode(self, post):
-        post.return_value = FakeResponse(
-            {"choices": [{"message": {"role": "assistant", "content": "{}"}}]}
-        )
+        post.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "{}"}}]
+        }
         model = {**self.model, "json_mode": True, "max_tokens": 100000}
 
         response = ai_client.call_ai("JSON 任务", model, structured_output=True)
 
         self.assertTrue(response.success)
-        payload = post.call_args.kwargs["json"]
+        payload = post.call_args.kwargs["payload"]
         self.assertEqual({"type": "json_object"}, payload["response_format"])
         self.assertEqual(100000, payload["max_tokens"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_deepseek_task_controls_thinking_effort_and_budget(self, post):
-        post.return_value = FakeResponse(
-            {"choices": [{"message": {"role": "assistant", "content": "正文"}}]}
-        )
+        post.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "正文"}}]
+        }
         model = {
             **self.model,
             "api_url": "https://api.deepseek.com/chat/completions",
@@ -133,17 +111,17 @@ class JournalAITests(unittest.TestCase):
 
         ai_client.call_ai("回顾", model, thinking=True, max_tokens=65536)
 
-        payload = post.call_args.kwargs["json"]
+        payload = post.call_args.kwargs["payload"]
         self.assertEqual({"type": "enabled"}, payload["thinking"])
         self.assertEqual("high", payload["reasoning_effort"])
         self.assertEqual(65536, payload["max_tokens"])
         self.assertNotIn("temperature", payload)
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_deepseek_non_thinking_task_is_explicit(self, post):
-        post.return_value = FakeResponse(
-            {"choices": [{"message": {"role": "assistant", "content": "正文"}}]}
-        )
+        post.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "正文"}}]
+        }
         model = {
             **self.model,
             "api_url": "https://api.deepseek.com/chat/completions",
@@ -152,24 +130,22 @@ class JournalAITests(unittest.TestCase):
 
         ai_client.call_ai("总结", model, thinking=False, max_tokens=4096)
 
-        payload = post.call_args.kwargs["json"]
+        payload = post.call_args.kwargs["payload"]
         self.assertEqual({"type": "disabled"}, payload["thinking"])
         self.assertNotIn("reasoning_effort", payload)
         self.assertEqual(0.2, payload["temperature"])
         self.assertEqual(4096, payload["max_tokens"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_output_length_stop_is_classified_as_truncation(self, post):
-        post.return_value = FakeResponse(
-            {
-                "choices": [
-                    {
-                        "finish_reason": "length",
-                        "message": {"role": "assistant", "content": '{"partial":'},
-                    }
-                ]
-            }
-        )
+        post.return_value = {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": '{"partial":'},
+                }
+            ]
+        }
 
         response = ai_client.call_ai("结构化任务", self.model)
 
@@ -177,23 +153,20 @@ class JournalAITests(unittest.TestCase):
         self.assertIn(ai_client.OUTPUT_TRUNCATED_MARKER, response.text)
         self.assertEqual(["length"], response.telemetry["finish_reasons"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_empty_stop_response_is_a_single_request_failure(self, post):
-        # 单次请求：模型只思考未给最终正文（空正文）直接判失败，不引导重试。
-        post.return_value = FakeResponse(
-            {
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "reasoning_content": "内部思考",
-                        },
-                    }
-                ]
-            }
-        )
+        post.return_value = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "内部思考",
+                    },
+                }
+            ]
+        }
 
         response = ai_client.call_ai("结构化任务", self.model)
 
@@ -201,30 +174,25 @@ class JournalAITests(unittest.TestCase):
         self.assertEqual("(AI 未给出最终回答)", response.text)
         self.assertEqual(1, post.call_count)
 
-
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_filtered_and_resource_exhausted_finishes_are_failures(self, post):
         post.side_effect = [
-            FakeResponse(
-                {
-                    "choices": [
-                        {
-                            "finish_reason": "content_filter",
-                            "message": {"role": "assistant", "content": "部分内容"},
-                        }
-                    ]
-                }
-            ),
-            FakeResponse(
-                {
-                    "choices": [
-                        {
-                            "finish_reason": "insufficient_system_resource",
-                            "message": {"role": "assistant", "content": ""},
-                        }
-                    ]
-                }
-            ),
+            {
+                "choices": [
+                    {
+                        "finish_reason": "content_filter",
+                        "message": {"role": "assistant", "content": "部分内容"},
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "finish_reason": "insufficient_system_resource",
+                        "message": {"role": "assistant", "content": ""},
+                    }
+                ]
+            },
         ]
 
         filtered = ai_client.call_ai("结构化任务", self.model)
@@ -254,16 +222,15 @@ class JournalAITests(unittest.TestCase):
         self.assertFalse(response.success)
         self.assertTrue(ai_client.is_config_failure(response.text))
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_connection_error_is_a_network_failure_from_single_request(self, post):
-        post.side_effect = ai_client.requests.ConnectionError("dns")
+        post.side_effect = urllib.error.URLError("dns")
 
         message, success = ai_client.call_ai("自动任务", self.model)
 
         self.assertFalse(success)
         self.assertTrue(ai_client.is_network_failure(message))
         self.assertEqual(1, post.call_count)
-
 
 
 if __name__ == "__main__":

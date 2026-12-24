@@ -4,15 +4,13 @@
   每次写入（新增 / 删除）都在跨进程 ``.journal.lock`` 下「读文件 → 按 entry_id 合并 →
   原子写回」，多进程并发或更新部署、重启都不会丢失当天记录。
 - ``Records/trash.md``：单文件垃圾桶（全部已删正文），同样以文件为准。
-- 变更令牌：``sha256(今天文件内容)``；``pull`` 始终返回今天全量，客户端按 ``entry_id``
-  幂等合并。
+- ``today_state`` 始终返回今天全量条目与墓碑，客户端按 ``entry_id`` 幂等合并。
 - 同一 ``entry_id`` 已存在时，**以文件现有内容为准**：视为已处理（客户端可清 outbox），
   不替换、不复活，并记一条 ``entry_id_conflict`` 日志。
 """
 
 import contextlib
 import datetime
-import hashlib
 import logging
 import re
 from pathlib import Path
@@ -266,18 +264,13 @@ class Store:
     # ---------- 读操作（直接以磁盘文件为准） ----------
 
     def today_state(self) -> dict:
-        """当前「今天」的权威全量：直接解析磁盘今天文件，返回条目、墓碑与 sha256 令牌。"""
+        """当前「今天」的权威全量：直接解析磁盘今天文件，返回条目与墓碑。"""
         today = today_utc8()
         content = self._read_today()
         _header, entries, tombstones = render.parse_day(content, today)
-        token = hashlib.sha256(content.encode("utf-8")).hexdigest()
         entries.sort(key=lambda e: (_as_int(e.get("ts")), e["entry_id"]))
         tombstones.sort(key=lambda t: (_as_int(t.get("entry_ts")), t["entry_id"]))
-        return {"token": token, "entries": entries, "tombstones": tombstones}
-
-    def pull(self) -> dict:
-        """返回「今天」的全量条目与墓碑（客户端按 entry_id 幂等合并）。"""
-        return self.today_state()
+        return {"entries": entries, "tombstones": tombstones}
 
     def today_file_counts(self) -> tuple[int, int]:
         """从「今天」的 Records 文件解析条目数与墓碑数（计数以文件为准）。"""
@@ -291,11 +284,3 @@ class Store:
             re.MULTILINE,
         )
         return len(entry_re.findall(content)), len(tomb_re.findall(content))
-
-    def snapshot(self) -> dict:
-        state = self.today_state()
-        return {
-            "token": state["token"],
-            "entries": {e["entry_id"]: e for e in state["entries"]},
-            "tombstones": {t["entry_id"]: t for t in state["tombstones"]},
-        }

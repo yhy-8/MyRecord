@@ -1,12 +1,17 @@
-"""OpenAI-compatible model requests and audit telemetry."""
+"""OpenAI-compatible model requests and audit telemetry (stdlib HTTP, zero third-party HTTP deps)."""
 
 import datetime
+import gzip
+import http.client
+import json
+import socket
+import ssl
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
-
-import requests
 
 from . import settings
 
@@ -45,11 +50,98 @@ def response_telemetry(response: object) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
-def _transient_http_error(error: requests.HTTPError) -> bool:
-    response = error.response
-    return response is not None and (
-        response.status_code in (408, 429) or 500 <= response.status_code < 600
+def _transient_http_status(status: int | None) -> bool:
+    return status is not None and (status in (408, 429) or 500 <= status < 600)
+
+
+class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
+    """连接阶段用 connect_timeout，建连后切换为 read_timeout。"""
+
+    def __init__(self, host: str, *args: Any, read_timeout: float | None = None, **kwargs: Any):
+        super().__init__(host, *args, **kwargs)
+        self._read_timeout = read_timeout
+
+    def connect(self) -> None:
+        super().connect()
+        if self._read_timeout is not None and self.sock is not None:
+            self.sock.settimeout(self._read_timeout)
+
+
+class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
+    """连接与 TLS 握手用 connect_timeout，完成后切换为 read_timeout。"""
+
+    def __init__(self, host: str, *args: Any, read_timeout: float | None = None, **kwargs: Any):
+        super().__init__(host, *args, **kwargs)
+        self._read_timeout = read_timeout
+
+    def connect(self) -> None:
+        super().connect()
+        if self._read_timeout is not None and self.sock is not None:
+            self.sock.settimeout(self._read_timeout)
+
+
+class _SplitTimeoutHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, read_timeout: float | None = None):
+        super().__init__()
+        self._read_timeout = read_timeout
+
+    def http_open(self, req: urllib.request.Request):
+        return self.do_open(
+            lambda host, **kw: _SplitTimeoutHTTPConnection(
+                host, read_timeout=self._read_timeout, **kw
+            ),
+            req,
+        )
+
+
+class _SplitTimeoutHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, read_timeout: float | None = None, context: ssl.SSLContext | None = None):
+        super().__init__(context=context)
+        self._read_timeout = read_timeout
+
+    def https_open(self, req: urllib.request.Request):
+        return self.do_open(
+            lambda host, **kw: _SplitTimeoutHTTPSConnection(
+                host, read_timeout=self._read_timeout, **kw
+            ),
+            req,
+            context=self._context,
+        )
+
+
+def _split_timeout(timeout: tuple[float, float] | float) -> tuple[float, float]:
+    if isinstance(timeout, tuple):
+        return float(timeout[0]), float(timeout[1])
+    value = float(timeout)
+    return value, value
+
+
+def _post_json(
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: tuple[float, float] | float,
+) -> dict[str, Any]:
+    """使用标准库发起 JSON POST（系统 CA 证书验证 + 分离连接/读取超时，原生兼容 zipapp）。"""
+    connect_timeout, read_timeout = _split_timeout(timeout)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers = {
+        "User-Agent": "MyRecord/1.0",
+        "Accept": "application/json",
+        **headers,
+    }
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    opener = urllib.request.build_opener(
+        _SplitTimeoutHTTPHandler(read_timeout),
+        _SplitTimeoutHTTPSHandler(read_timeout, context=ssl.create_default_context()),
     )
+    with opener.open(req, timeout=connect_timeout) as response:
+        raw = response.read()
+        encoding = str(response.headers.get("Content-Encoding") or "").strip().lower()
+        if encoding == "gzip":
+            raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
 
 
 # 展示/分组统一时区：epoch 是无时区的绝对时间，时间统一按 UTC+8 展示（非配置项）。
@@ -195,14 +287,12 @@ def call_ai(
 
     try:
         http_attempts = 1
-        response = requests.post(
+        data = _post_json(
             api_url,
             headers=headers,
-            json=payload,
+            payload=payload,
             timeout=effective_timeout,
         )
-        response.raise_for_status()
-        data = response.json()
         choice = data["choices"][0]
         message = choice["message"]
         finish_reason = str(choice.get("finish_reason", ""))
@@ -231,24 +321,39 @@ def call_ai(
         if text:
             return finish(text, True)
         return finish("(AI 未给出最终回答)", False)
-    except (requests.ConnectionError, requests.Timeout) as error:
-        return finish(f"{NETWORK_ERROR_MARKER} {error}", False)
-    except requests.HTTPError as error:
+    except urllib.error.HTTPError as error:
+        status = getattr(error, "code", None)
+        body_text = ""
+        try:
+            raw_err = error.read()
+            if isinstance(raw_err, bytes):
+                body_text = raw_err.decode("utf-8", errors="replace")
+            elif isinstance(raw_err, str):
+                body_text = raw_err
+        except Exception:
+            pass
         error_message = str(error)
-        if error.response is not None:
-            error_message += f" | {error.response.text}"
-        status = error.response.status_code if error.response is not None else None
+        if body_text:
+            error_message += f" | {body_text}"
         if status == 429:
             prefix = RATE_LIMIT_ERROR_MARKER
         elif status in (401, 403):
             prefix = CONFIG_ERROR_MARKER
         else:
-            prefix = NETWORK_ERROR_MARKER if _transient_http_error(error) else "接口异常:"
+            prefix = (
+                NETWORK_ERROR_MARKER
+                if _transient_http_status(status)
+                else "接口异常:"
+            )
         return finish(f"{prefix} {error_message}", False)
-    except requests.RequestException as error:
-        error_message = str(error)
-        if error.response is not None:
-            error_message += f" | {error.response.text}"
-        return finish(f"接口异常: {error_message}", False)
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        socket.timeout,
+        ConnectionError,
+        ssl.SSLError,
+        http.client.HTTPException,
+    ) as error:
+        return finish(f"{NETWORK_ERROR_MARKER} {error}", False)
     except Exception as error:
         return finish(f"接口异常: {error}", False)

@@ -71,14 +71,17 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(rejected, ["old-1"])
         self.assertEqual([], store.today_state()["entries"])
 
-    def test_pull_returns_full_today(self):
+    def test_today_state_returns_full_today_without_token(self):
         store = Store(_tmp_records_dir())
         store.append_entries(
             "a", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "x"}]
         )
-        first = store.pull()
+        first = store.today_state()
         self.assertEqual(["a-1"], [e["entry_id"] for e in first["entries"]])
-        again = store.pull()
+        self.assertNotIn("token", first)
+        self.assertFalse(hasattr(store, "pull"))
+        self.assertFalse(hasattr(store, "snapshot"))
+        again = store.today_state()
         self.assertEqual(["a-1"], [e["entry_id"] for e in again["entries"]])
 
     def test_append_entries_does_not_resurrect_tombstoned(self):
@@ -88,9 +91,9 @@ class StoreTest(unittest.TestCase):
         store.apply_deletes("a", [{"entry_id": "x-1", "date": _today(), "entry": entry}])
         accepted, _ = store.append_entries("a", [entry])
         self.assertIn("x-1", accepted)
-        snap = store.snapshot()
-        self.assertNotIn("x-1", snap["entries"])
-        self.assertIn("x-1", snap["tombstones"])
+        state = store.today_state()
+        self.assertNotIn("x-1", [e["entry_id"] for e in state["entries"]])
+        self.assertIn("x-1", [t["entry_id"] for t in state["tombstones"]])
 
     def test_store_has_no_memory_cache_or_state_json(self):
         records_dir = _tmp_records_dir()
@@ -113,7 +116,8 @@ class StoreTest(unittest.TestCase):
             "vivo", [{"entry_id": "1000", "date": _today(), "ts": 1000, "tag": "", "text": "被改"}]
         )
         self.assertIn("1000", accepted)
-        self.assertEqual("原始", store.snapshot()["entries"]["1000"]["text"])
+        by_id = {e["entry_id"]: e for e in store.today_state()["entries"]}
+        self.assertEqual("原始", by_id["1000"]["text"])
 
     def test_append_normalizes_path_traversal_date(self):
         store = Store(_tmp_records_dir())
@@ -122,7 +126,8 @@ class StoreTest(unittest.TestCase):
             [{"entry_id": "x-1", "date": "../../escape", "ts": _today_ts(8), "tag": "", "text": "hi"}],
         )
         self.assertIn("x-1", accepted)
-        self.assertEqual(_today(), store.snapshot()["entries"]["x-1"]["date"])
+        by_id = {e["entry_id"]: e for e in store.today_state()["entries"]}
+        self.assertEqual(_today(), by_id["x-1"]["date"])
         self.assertFalse((store.records_dir.parent / "escape.md").exists())
 
 
@@ -138,9 +143,10 @@ class StoreDeleteTest(unittest.TestCase):
         )
         self.assertEqual(accepted, [str(ts)])
         self.assertEqual(rejected, [])
-        snap = store.snapshot()
-        self.assertNotIn(str(ts), snap["entries"])
-        self.assertEqual(ts, snap["tombstones"][str(ts)]["entry_ts"])
+        state = store.today_state()
+        self.assertNotIn(str(ts), [e["entry_id"] for e in state["entries"]])
+        tombs = {t["entry_id"]: t for t in state["tombstones"]}
+        self.assertEqual(ts, tombs[str(ts)]["entry_ts"])
         self.assertIn("将被删", (records_dir / "trash.md").read_text(encoding="utf-8"))
 
     def test_apply_deletes_unknown_id_with_body(self):
@@ -222,7 +228,7 @@ class StdioSessionTest(unittest.TestCase):
         )
         self.assertTrue(resp["ok"])
         self.assertEqual(["a-1"], resp["data"]["accepted"])
-        self.assertEqual(64, len(resp["data"]["token"]))
+        self.assertNotIn("token", resp["data"])
 
         pull = self.session.handle_request({"id": 3, "op": "pull", "device": "MK8"})
         self.assertTrue(pull["ok"])

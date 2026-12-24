@@ -51,6 +51,67 @@ class ServerMainDeployTests(unittest.TestCase):
         )
         self.assertIn("User=ubuntu", text)
 
+    def test_render_systemd_for_zipapp_runs_pyz_directly(self):
+        pyz = Path("/home/my-record/MyRecord-server.pyz")
+        text = server_main._render_systemd(
+            "/usr/bin/python3", pyz.parent, user="root", zipapp=pyz
+        )
+        self.assertIn("ExecStart=/usr/bin/python3 /home/my-record/MyRecord-server.pyz run", text)
+        self.assertIn("WorkingDirectory=/home/my-record", text)
+        self.assertNotIn("-m ", text)
+        self.assertNotIn("WantedBy=", text)
+
+    def test_deploy_zipapp_skips_venv_and_allows_hyphenated_directory(self):
+        server_unit = self.root / "systemd" / "myrecord-server.service"
+        home = self.root / "my-record"
+        home.mkdir()
+        (home / ".venv").mkdir()  # 旧虚拟环境存在时应给出清理提示
+        pyz = home / "MyRecord-server.pyz"
+        pyz.write_bytes(b"PK")
+        out = io.StringIO()
+        with patch("server.main.os.geteuid", return_value=0, create=True), patch(
+            "server.main.config.zipapp_path", return_value=pyz
+        ), patch("server.main.config.config_path", return_value=home / "config.yaml"), patch(
+            "server.main._SYSTEMD_UNIT_PATH", server_unit
+        ), patch("server.main._chown_tree"), patch("sys.stdout", out), patch(
+            "server.main.subprocess.run"
+        ) as run:
+            rc = server_main.main(["deploy"])
+        self.assertEqual(0, rc)
+        summary = out.getvalue()
+        self.assertIn("单文件 zipapp", summary)
+        self.assertIn(home.as_posix(), summary)
+        self.assertIn("旧虚拟环境", summary)
+        unit_text = server_unit.read_text(encoding="utf-8")
+        self.assertIn(f"{pyz.as_posix()} run", unit_text)
+        self.assertIn(f"WorkingDirectory={home.as_posix()}", unit_text)
+        calls = [c.args[0] for c in run.call_args_list]
+        self.assertEqual(
+            calls,
+            [
+                ["systemctl", "daemon-reload"],
+                ["systemctl", "start", "myrecord-server"],
+            ],
+        )
+
+    def test_deploy_source_clean_venv_removes_existing_venv_before_bootstrap(self):
+        fake_venv = self.root / "srv" / ".venv"
+        fake_venv.mkdir(parents=True)
+        (fake_venv / "stale.txt").write_text("old", encoding="utf-8")
+        with patch("server.main.os.geteuid", return_value=0, create=True), patch(
+            "server.main._SYSTEMD_UNIT_PATH", self.root / "x.service"
+        ), patch("server.main._venv_dir", return_value=fake_venv), patch(
+            "server.main._running_in_venv", return_value=False
+        ), patch("sys.stdout", io.StringIO()), patch(
+            "server.main.subprocess.run"
+        ) as run:
+            run.return_value.returncode = 0
+            rc = server_main.main(["deploy", "--clean-venv"])
+        self.assertEqual(0, rc)
+        self.assertFalse(fake_venv.exists())
+        calls = [c.args[0] for c in run.call_args_list]
+        self.assertEqual([_sys.executable, "-m", "venv", fake_venv.as_posix()], calls[0])
+
     def test_resolve_deploy_user_prefers_explicit_then_sudo_user_then_root(self):
         with patch.dict("os.environ", {"SUDO_USER": "ubuntu"}, clear=False):
             self.assertEqual("alice", server_main._resolve_deploy_user("alice"))
@@ -263,9 +324,32 @@ class ServerMainSubcommandsTest(unittest.TestCase):
             with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 server_main.parse_args([removed])
 
-    def test_stdio_subcommand_accepted(self):
-        args = server_main.parse_args(["stdio"])
-        self.assertEqual("stdio", args.command)
+    def test_stdio_and_backup_subcommands_accepted(self):
+        self.assertEqual("stdio", server_main.parse_args(["stdio"]).command)
+        bak = server_main.parse_args(["backup", "--dir", "/tmp/b", "--keep", "3"])
+        self.assertEqual("backup", bak.command)
+        self.assertEqual("/tmp/b", bak.dir)
+        self.assertEqual(3, bak.keep)
+
+    def test_backup_command_creates_archive_and_handles_missing_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            out_dir = root / "out"
+            with patch.object(
+                server_main.config,
+                "load",
+                return_value=_data_dir_config(data_dir),
+            ):
+                with patch("sys.stderr", io.StringIO()):
+                    self.assertEqual(2, server_main.main(["backup", "--dir", str(out_dir)]))
+                (data_dir / "Records").mkdir(parents=True)
+                (data_dir / "Records" / "2026-07-14.md").write_text("# 2026-07-14\n", encoding="utf-8")
+                out = io.StringIO()
+                with patch("sys.stdout", out):
+                    self.assertEqual(0, server_main.main(["backup", "--dir", str(out_dir), "--keep", "2"]))
+                self.assertIn("已备份", out.getvalue())
+                self.assertEqual(1, len(list(out_dir.glob("MyRecord-data-*.tar.gz"))))
 
     def test_analysis_exports_symbols_used_by_main(self):
         import server.ai.analysis as analysis

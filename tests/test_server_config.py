@@ -70,6 +70,26 @@ class ServerConfigTests(unittest.TestCase):
         self.assertEqual((self.root / "data").resolve(), value["server"]["data_dir"])
         self.assertEqual({"other": True, "client": {"x": 1}}, value["raw"])
 
+    def test_zipapp_paths_resolve_next_to_server_pyz(self):
+        import zipimport
+
+        from server.ai import settings as ai_settings
+        from server.hub import backup as hub_backup
+
+        class _FakeZipImporter(zipimport.zipimporter):
+            def __init__(self, archive: str):
+                self.archive = archive
+
+        pyz = self.root / "my-record" / "MyRecord-server.pyz"
+        fake_loader = _FakeZipImporter(str(pyz))
+        with patch.dict(config.__dict__, {"__loader__": fake_loader}):
+            self.assertTrue(config.is_zipapp())
+            self.assertEqual(pyz.resolve(), config.zipapp_path())
+            self.assertEqual(pyz.resolve().parent, config.server_home())
+            self.assertEqual(pyz.resolve().parent / "config.yaml", config.config_path())
+            self.assertEqual(pyz.resolve().parent / "config.yaml", ai_settings._get_config_path())
+            self.assertEqual(pyz.resolve().parent / "backups", hub_backup.default_backup_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

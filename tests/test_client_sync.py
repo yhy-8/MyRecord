@@ -81,7 +81,6 @@ def _stdio_subprocess_cmd(data_dir: Path) -> list[str]:
 
 class ClientSyncE2ETestBase(unittest.TestCase):
     def setUp(self):
-        self._real_state_path = sync._state_path
         self._real_outbox_path = sync._outbox_path
         self._real_config_load = client_config.load
         self._real_device_name = client_identity.device_name
@@ -94,7 +93,6 @@ class ClientSyncE2ETestBase(unittest.TestCase):
     def tearDown(self):
         for c in self._clients:
             c.close()
-        sync._state_path = self._real_state_path
         sync._outbox_path = self._real_outbox_path
         client_config.load = self._real_config_load
         client_identity.device_name = self._real_device_name
@@ -121,7 +119,6 @@ class ClientSyncE2ETestBase(unittest.TestCase):
         analysis.mkdir(parents=True, exist_ok=True)
         state.mkdir(parents=True, exist_ok=True)
         patches = [
-            patch.object(sync, "_state_path", return_value=state / "state.json"),
             patch.object(sync, "_outbox_path", return_value=state / "outbox.json"),
             patch.object(
                 client_config, "load", return_value=_client_settings(records, analysis)
@@ -154,19 +151,21 @@ class ClientSyncE2ETestBase(unittest.TestCase):
 
 class WritePushReconcileTest(ClientSyncE2ETestBase):
     def test_push_and_reconcile_back_to_local(self):
-        client_a, pa = self._new_client(self.device_a, _tmp_dir("cli-a-"))
+        root_a = _tmp_dir("cli-a-")
+        client_a, pa = self._new_client(self.device_a, root_a)
         try:
-            client_a.pull()
+            client_a.reconcile()
             client_a.push_new(self._entry(self.device_a, 1, 1717200000, "第一条记录"))
             day = journal.day_path(_TODAY).read_text(encoding="utf-8")
             self.assertIn("第一条记录", day)
             self.assertIn(f"{self.device_a}-1", day)
+            self.assertFalse((root_a / "state" / "state.json").exists())
         finally:
             self._stop(pa, client_a)
 
 
 class FanoutBetweenDevicesTest(ClientSyncE2ETestBase):
-    def test_device_b_receives_via_pull(self):
+    def test_device_b_receives_via_reconcile(self):
         root_a = _tmp_dir("cli-a-")
         root_b = _tmp_dir("cli-b-")
         client_a, pa = self._new_client(self.device_a, root_a)
@@ -176,7 +175,7 @@ class FanoutBetweenDevicesTest(ClientSyncE2ETestBase):
             self._stop(pa, client_a)
         client_b, pb = self._new_client(self.device_b, root_b)
         try:
-            client_b.pull()
+            client_b.reconcile()
             content = (root_b / "Records" / f"{_TODAY}.md").read_text(encoding="utf-8")
             self.assertIn("来自设备A", content)
             self.assertIn(f"{self.device_a}-1", content)
@@ -226,7 +225,7 @@ class TombstoneAntiResurrectionTest(ClientSyncE2ETestBase):
 
         client_b, pb = self._new_client(self.device_b, root_b)
         try:
-            client_b.pull()
+            client_b.reconcile()
             b_file = root_b / "Records" / f"{_TODAY}.md"
             self.assertIn("将被删除", b_file.read_text(encoding="utf-8"))
         finally:
@@ -244,7 +243,7 @@ class TombstoneAntiResurrectionTest(ClientSyncE2ETestBase):
 
         client_b, pb = self._new_client(self.device_b, root_b)
         try:
-            client_b.pull()
+            client_b.reconcile()
             b_content = (root_b / "Records" / f"{_TODAY}.md").read_text(encoding="utf-8")
             self.assertNotIn("将被删除", b_content)
             self.assertIn("myrecord-tombstone", b_content)

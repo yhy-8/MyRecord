@@ -9,9 +9,15 @@ Log/
 # 服务端运行时数据空间（Records、Trash、报告、日志）。
 server/data/
 
-# 客户端本地同步游标与离线待推送队列（运行时生成）。
-client/state.json
+# 客户端离线待推送队列（运行时生成）。
 client/outbox.json
+client/state.json
+
+# 单文件打包临时与产出目录
+*.pyz
+dist/
+build_client/
+build_server/
 
 # 运行时配置：config.example.yaml 是提交的模板，此处是用户实际配置，不入版本库。
 # 服务端 config.yaml 含模型 API Key，客户端 config.yaml 含 SSH 连接配置；

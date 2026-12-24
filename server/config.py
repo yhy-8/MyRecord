@@ -1,5 +1,6 @@
-"""服务端配置：数据目录与 AI 模型配置。"""
+"""服务端配置：运行根目录推导（兼容源码与单文件 zipapp）、数据目录与 AI 模型配置。"""
 
+import zipimport
 from pathlib import Path
 
 _DEFAULTS = {
@@ -7,8 +8,32 @@ _DEFAULTS = {
 }
 
 
+def zipapp_path() -> Path | None:
+    """若当前以单文件 zipapp（MyRecord-server.pyz）运行，返回其绝对路径；否则返回 None。"""
+    loader = globals().get("__loader__")
+    if isinstance(loader, zipimport.zipimporter):
+        return Path(loader.archive).resolve()
+    return None
+
+
+def is_zipapp() -> bool:
+    return zipapp_path() is not None
+
+
+def server_home() -> Path:
+    """服务端运行根目录（存放 config.yaml、data/、backups/）。
+
+    - 单文件 zipapp（MyRecord-server.pyz）：.pyz 所在目录；
+    - 源码运行：server/ 目录本身。
+    """
+    archive = zipapp_path()
+    if archive is not None:
+        return archive.parent
+    return Path(__file__).resolve().parent
+
+
 def config_path() -> Path:
-    return Path(__file__).resolve().parent / "config.yaml"
+    return server_home() / "config.yaml"
 
 
 def _is_absolute_path(p: Path) -> bool:
@@ -25,8 +50,8 @@ def _merge(base: dict, extra: dict) -> dict:
 
 
 def load() -> dict:
-    # yaml 是第三方依赖，仅在实际读取 config.yaml 时才导入；
-    # 这样 `python -m server.main deploy` 可以在未装依赖的默认环境下启动自举（见 main._command_deploy）。
+    # yaml 是服务端唯一的第三方依赖，仅在实际读取 config.yaml 时导入；
+    # 这样源码模式下 `python -m server.main deploy` 仍可在未装依赖的默认环境中自举建 venv。
     import yaml
 
     path = config_path()

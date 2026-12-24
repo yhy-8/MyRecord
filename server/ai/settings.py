@@ -29,8 +29,8 @@ def is_valid_http_url(value: object) -> bool:
 
 
 def _get_config_path() -> Path:
-    """获取服务端 config.yaml 路径（位于服务目录根）。"""
-    return Path(__file__).resolve().parent.parent / "config.yaml"
+    """获取服务端 config.yaml 路径（自动适配源码目录与单文件 MyRecord-server.pyz）。"""
+    return server_config.config_path()
 
 
 def _load_config() -> dict:

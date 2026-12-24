@@ -1,13 +1,22 @@
-"""AI 客户端错误分类与异常路径单元测试。
+"""AI 客户端错误分类与标准库 HTTP 传输单元测试。
 
 补足 ai_client.call_ai 的异常处理分支：
 - HTTP 错误分类：429（限流）/ 401、403（配置错）/ 5xx（瞬时网络）/ 其他 4xx（接口异常）
-- requests.RequestException / 泛异常兜底
+- URLError / TimeoutError / ConnectionError / SSLError / HTTPException 与泛异常兜底
 - 活动模型配置缺失（非 dict / 空 model_id / 无效 api_url / 空 api_key）
 - 输出截断 / 内容过滤 / 资源不足 / 空正文
+- 标准库 _post_json 真实本地回环 HTTP POST（含 gzip 响应解码与分离超时）
 """
 
+import gzip
+import http.client
+import http.server
+import io
+import json
+import ssl
+import threading
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from server.ai import ai_client
@@ -23,24 +32,14 @@ from server.ai.ai_client import (
 )
 
 
-class _FakeHTTPResponse:
-    def __init__(self, status_code=200, text=""):
-        self.status_code = status_code
-        self.text = text
-
-
-class _RaisingResponse:
-    """在 raise_for_status 时抛 HTTPError，并带 response 供分类。"""
-
-    def __init__(self, status_code, text=""):
-        self.status_code = status_code
-        self.text = text
-        self.response = _FakeHTTPResponse(status_code, text)
-
-    def raise_for_status(self):
-        raise ai_client.requests.HTTPError(
-            f"{self.status_code} error", response=self
-        )
+def _http_error(code: int, body: str = "", reason: str = "error") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        url="https://example.test/v1",
+        code=code,
+        msg=reason,
+        hdrs={},
+        fp=io.BytesIO(body.encode("utf-8")),
+    )
 
 
 class CallAIConfigFailureTests(unittest.TestCase):
@@ -77,10 +76,11 @@ class CallAIConfigFailureTests(unittest.TestCase):
         self.assertTrue(is_config_failure(response.text))
 
     def test_valid_config_without_network_reports_network_error(self):
-        # api_url 无法连到（用立刻失败的 timeout/拒绝），应归为网络异常
         model = {**self.model, "api_url": "https://127.0.0.1:1/never/there"}
-        with patch("server.ai.ai_client.requests.post",
-                   side_effect=ai_client.requests.ConnectionError("conn refused")):
+        with patch(
+            "server.ai.ai_client._post_json",
+            side_effect=urllib.error.URLError("conn refused"),
+        ):
             response = call_ai("问题", model)
         self.assertFalse(response.success)
         self.assertTrue(is_network_failure(response.text))
@@ -89,7 +89,9 @@ class CallAIConfigFailureTests(unittest.TestCase):
 class HTTPErrorClassificationTests(unittest.TestCase):
     def setUp(self):
         self.model = {
-            "name": "m", "model_id": "m", "api_url": "https://example.test/v1",
+            "name": "m",
+            "model_id": "m",
+            "api_url": "https://example.test/v1",
             "api_key": "sk-x",
         }
         self.ok_choices = {
@@ -97,123 +99,135 @@ class HTTPErrorClassificationTests(unittest.TestCase):
             "usage": {},
         }
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_429_is_rate_limit(self, post):
-        post.return_value = _RaisingResponse(429, "rate limited")
+        post.side_effect = _http_error(429, "rate limited")
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertIn(RATE_LIMIT_ERROR_MARKER, response.text)
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_401_403_are_config_failure(self, post):
         for code in (401, 403):
-            post.return_value = _RaisingResponse(code, "forbidden")
+            post.side_effect = _http_error(code, "forbidden")
             response = call_ai("问题", self.model)
             self.assertFalse(response.success)
             self.assertTrue(is_config_failure(response.text), f"status {code}")
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_5xx_is_network_failure(self, post):
         for code in (500, 503, 502):
-            post.return_value = _RaisingResponse(code, "internal")
+            post.side_effect = _http_error(code, "internal")
             response = call_ai("问题", self.model)
             self.assertFalse(response.success)
             self.assertTrue(is_network_failure(response.text), f"status {code}")
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_other_4xx_is_interface_error(self, post):
-        post.return_value = _RaisingResponse(400, "bad request")
+        post.side_effect = _http_error(400, "bad request")
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertNotIn(NETWORK_ERROR_MARKER, response.text)
         self.assertIn("接口异常", response.text)
-        # 错误响应体被附加到消息里，便于诊断
         self.assertIn("bad request", response.text)
 
-    @patch("server.ai.ai_client.requests.post")
-    def test_http_error_without_response_is_interface_error(self, post):
-        def raise_noresp(_url, **_kw):
-            raise ai_client.requests.HTTPError("boom")
-
-        # HTTPError 无 response 时的兜底
-        post.side_effect = lambda *a, **k: (_ for _ in ()).throw(
-            ai_client.requests.HTTPError("boom")
-        )
-        response = call_ai("问题", self.model)
-        self.assertFalse(response.success)
-
-    @patch("server.ai.ai_client.requests.post")
-    def test_generic_request_exception_is_interface_error(self, post):
-        post.side_effect = ai_client.requests.TooManyRedirects("redirect loop")
+    @patch("server.ai.ai_client._post_json")
+    def test_redirect_loop_http_error_is_interface_error(self, post):
+        post.side_effect = _http_error(302, "", "redirect loop")
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertIn("接口异常", response.text)
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
+    def test_timeout_ssl_and_remote_disconnect_are_network_failures(self, post):
+        for exc in (
+            TimeoutError("read timed out"),
+            ConnectionResetError("reset"),
+            ssl.SSLError("tls drop"),
+            http.client.RemoteDisconnected("closed"),
+        ):
+            post.side_effect = exc
+            response = call_ai("问题", self.model)
+            self.assertFalse(response.success)
+            self.assertTrue(is_network_failure(response.text), repr(exc))
+
+    @patch("server.ai.ai_client._post_json")
     def test_unexpected_exception_is_interface_error(self, post):
         post.side_effect = RuntimeError("weird")
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertIn("接口异常", response.text)
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_insufficient_system_resource_is_network_failure(self, post):
-        post.return_value = _Resp(self.ok_choices | {
-            "choices": [{"message": {"role": "assistant", "content": ""},
-                         "finish_reason": "insufficient_system_resource"}]
-        })
+        post.return_value = self.ok_choices | {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": ""},
+                    "finish_reason": "insufficient_system_resource",
+                }
+            ]
+        }
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertTrue(is_network_failure(response.text))
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_content_filter_marker(self, post):
-        post.return_value = _Resp(self.ok_choices | {
-            "choices": [{"message": {"role": "assistant", "content": "部分"},
-                         "finish_reason": "content_filter"}]
-        })
+        post.return_value = self.ok_choices | {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": "部分"},
+                    "finish_reason": "content_filter",
+                }
+            ]
+        }
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertIn(OUTPUT_FILTERED_MARKER, response.text)
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_truncated_marker(self, post):
-        post.return_value = _Resp(self.ok_choices | {
-            "choices": [{"message": {"role": "assistant", "content": "{"},
-                         "finish_reason": "length"}]
-        })
+        post.return_value = self.ok_choices | {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": "{"},
+                    "finish_reason": "length",
+                }
+            ]
+        }
         response = call_ai("问题", self.model)
         self.assertFalse(response.success)
         self.assertIn(OUTPUT_TRUNCATED_MARKER, response.text)
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_reasoning_effort_uniformly_controlled_by_model_config(self, post):
-        post.return_value = _Resp(self.ok_choices)
+        post.return_value = self.ok_choices
         model = {**self.model, "reasoning_effort": "high"}
 
-        # 默认 thinking=None（日总结与周/月报统一走此路径）：按 model.reasoning_effort 自动开启并透传
         call_ai("问题", model)
-        self.assertEqual("high", post.call_args.kwargs["json"]["reasoning_effort"])
+        self.assertEqual("high", post.call_args.kwargs["payload"]["reasoning_effort"])
 
-        # DeepSeek 下同样自动开启 thinking 并跳过 temperature
-        ds = {**model, "api_url": "https://api.deepseek.com/chat/completions", "temperature": 0.5}
+        ds = {
+            **model,
+            "api_url": "https://api.deepseek.com/chat/completions",
+            "temperature": 0.5,
+        }
         call_ai("问题", ds)
-        ds_payload = post.call_args.kwargs["json"]
+        ds_payload = post.call_args.kwargs["payload"]
         self.assertEqual({"type": "enabled"}, ds_payload["thinking"])
         self.assertEqual("high", ds_payload["reasoning_effort"])
         self.assertNotIn("temperature", ds_payload)
 
-        # 显式关闭 thinking=False 时不下发 reasoning_effort
         call_ai("问题", model, thinking=False)
-        self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
+        self.assertNotIn("reasoning_effort", post.call_args.kwargs["payload"])
 
-        # 配置留空时不下发 reasoning_effort
         call_ai("问题", {**self.model, "reasoning_effort": ""})
-        self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
+        self.assertNotIn("reasoning_effort", post.call_args.kwargs["payload"])
 
-    @patch("server.ai.ai_client.requests.post")
+    @patch("server.ai.ai_client._post_json")
     def test_timeout_scales_for_thinking_and_reports(self, post):
-        post.return_value = _Resp(self.ok_choices)
+        post.return_value = self.ok_choices
         call_ai("总结", self.model, max_tokens=16384)
         self.assertEqual((15, 300), post.call_args.kwargs["timeout"])
 
@@ -221,39 +235,86 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         self.assertEqual((15, 600), post.call_args.kwargs["timeout"])
 
 
-class _Resp:
-    def __init__(self, data):
-        self.data = data
-        self.status_code = 200
-        self.text = ""
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self.data
-
-
 class TransientHttpHelperTests(unittest.TestCase):
-    def test_transient_http_error_true_for_5xx_and_429_408(self):
+    def test_transient_http_status_true_for_5xx_and_429_408(self):
         for code in (408, 429, 500, 503):
             self.assertTrue(
-                ai_client._transient_http_error(_Err(code)),
+                ai_client._transient_http_status(code),
                 f"应视为瞬时: {code}",
             )
 
-    def test_transient_http_error_false_for_stable_4xx(self):
-        for code in (400, 401, 403, 404):
-            self.assertFalse(ai_client._transient_http_error(_Err(code)))
-
-    def test_transient_http_error_false_without_response(self):
-        self.assertFalse(ai_client._transient_http_error(_Err(None)))
+    def test_transient_http_status_false_for_stable_4xx_or_none(self):
+        for code in (None, 400, 401, 403, 404):
+            self.assertFalse(ai_client._transient_http_status(code))
 
 
-class _Err:
-    def __init__(self, code):
-        self.response = None if code is None else object()
-        self.response = _FakeHTTPResponse(code) if code is not None else None
+class StdlibPostJsonLoopbackTests(unittest.TestCase):
+    """通过真实本地 HTTP 回环服务验证标准库 _post_json（UTF-8、gzip、User-Agent 与错误码）。"""
+
+    def test_post_json_roundtrip_and_gzip_and_error(self):
+        received: dict = {}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                received["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+                received["ua"] = self.headers.get("User-Agent")
+                received["auth"] = self.headers.get("Authorization")
+                if self.path == "/gzip":
+                    payload = gzip.compress(
+                        json.dumps({"choices": [{"message": {"content": "压缩回答"}}]}).encode("utf-8")
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/err":
+                    body = b"bad-payload"
+                    self.send_response(400)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({"choices": [{"message": {"content": "正常回答"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            model = {
+                "name": "local",
+                "model_id": "m1",
+                "api_url": f"http://127.0.0.1:{port}/ok",
+                "api_key": "sk-local",
+            }
+            resp = call_ai("你好", model, timeout=(5, 10))
+            self.assertTrue(resp.success)
+            self.assertEqual("正常回答", resp.text)
+            self.assertEqual("MyRecord/1.0", received["ua"])
+            self.assertEqual("Bearer sk-local", received["auth"])
+            self.assertEqual("m1", received["body"]["model"])
+
+            resp_gz = call_ai("你好", {**model, "api_url": f"http://127.0.0.1:{port}/gzip"}, timeout=(5, 10))
+            self.assertTrue(resp_gz.success)
+            self.assertEqual("压缩回答", resp_gz.text)
+
+            resp_err = call_ai("你好", {**model, "api_url": f"http://127.0.0.1:{port}/err"}, timeout=(5, 10))
+            self.assertFalse(resp_err.success)
+            self.assertIn("bad-payload", resp_err.text)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

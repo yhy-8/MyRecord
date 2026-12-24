@@ -1,11 +1,9 @@
-"""server/hub/backup.py：由服务端内置调度的每周数据备份。
-
-备份作为子进程执行 server/deploy/backup.sh；上次成功时间持久化在 data 目录
-`.backup-state.json`。测试用假锁与假的 subprocess.run，不真正触发备份脚本。
-"""
+"""server/hub/backup.py：纯 Python 标准库 tarfile 内置每周数据备份测试。"""
 
 import datetime
 import json
+import os
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,28 +18,22 @@ class _FakeLock:
         pass
 
 
-class _FakeResult:
-    def __init__(self, returncode=0, stdout="", stderr=""):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-
-
 class BackupSchedulerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.data_dir = Path(self.tmp.name) / "data"
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.root = Path(self.tmp.name)
+        self.data_dir = self.root / "data"
+        self.backup_dir = self.root / "backups"
+        (self.data_dir / "Records").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "Records" / "2026-07-14.md").write_text(
+            "# 2026-07-14\n内容\n", encoding="utf-8"
+        )
         self.addCleanup(self.tmp.cleanup)
-        self.lock_patch = patch("server.hub.backup.FileLock.acquire", return_value=_FakeLock())
+        self.lock_patch = patch(
+            "server.hub.backup.FileLock.acquire", return_value=_FakeLock()
+        )
         self.lock_patch.start()
         self.addCleanup(self.lock_patch.stop)
-
-    def _run_patch(self, result=None):
-        run = patch("server.hub.backup.subprocess.run", return_value=result or _FakeResult())
-        mock = run.start()
-        self.addCleanup(run.stop)
-        return mock
 
     def _state(self):
         path = self.data_dir / ".backup-state.json"
@@ -55,72 +47,66 @@ class BackupSchedulerTests(unittest.TestCase):
             json.dumps({"last_backup_at": last_backup_at}, ensure_ascii=False),
         )
 
-    def test_backup_script_resolves_to_deploy_dir(self):
-        expected = Path(backup.__file__).resolve().parent.parent / "deploy" / "backup.sh"
-        self.assertEqual(backup._backup_script(), expected)
+    def test_create_backup_writes_valid_tar_gz_and_prunes_old_archives(self):
+        t0 = datetime.datetime(2026, 7, 1, 0, 0, 0)
+        created = []
+        for idx in range(4):
+            archive = backup.create_backup(
+                self.data_dir,
+                self.backup_dir,
+                keep=2,
+                now=t0 + datetime.timedelta(seconds=idx),
+            )
+            # 区分 mtime，确保保留最新的 2 份
+            ts = 1_700_000_000 + idx * 10
+            os.utime(archive, (ts, ts))
+            created.append(archive)
 
-    def test_due_when_never_backed_up_runs_script_and_records_time(self):
-        run = self._run_patch(_FakeResult(returncode=0, stdout="已备份"))
-        backup.run_backup_if_due(self.data_dir)
-        run.assert_called_once()
+        remaining = sorted(self.backup_dir.glob("MyRecord-data-*.tar.gz"))
+        self.assertEqual(2, len(remaining))
+        self.assertEqual([created[-2], created[-1]], remaining)
+        with tarfile.open(remaining[-1], "r:gz") as tar:
+            names = tar.getnames()
+        self.assertIn("data/Records/2026-07-14.md", names)
+
+    def test_create_backup_skips_nested_backup_dir_to_avoid_self_inclusion(self):
+        nested = self.data_dir / "nested_backups"
+        archive = backup.create_backup(self.data_dir, nested, keep=3)
+        with tarfile.open(archive, "r:gz") as tar:
+            names = tar.getnames()
+        self.assertIn("data/Records/2026-07-14.md", names)
+        self.assertFalse(any("nested_backups" in n for n in names))
+
+    def test_create_backup_raises_when_data_dir_missing(self):
+        with self.assertRaises(FileNotFoundError):
+            backup.create_backup(self.root / "missing", self.backup_dir)
+
+    def test_due_when_never_backed_up_creates_archive_and_records_time(self):
+        backup.run_backup_if_due(self.data_dir, self.backup_dir)
+        archives = list(self.backup_dir.glob("MyRecord-data-*.tar.gz"))
+        self.assertEqual(1, len(archives))
         self.assertTrue(self._state()["last_backup_at"])
+        self.assertNotIn("last_error", self._state())
 
     def test_not_due_within_interval(self):
         self._write_state(datetime.datetime.now().isoformat(timespec="seconds"))
-        run = self._run_patch()
-        backup.run_backup_if_due(self.data_dir)
-        run.assert_not_called()
+        with patch("server.hub.backup.create_backup") as create:
+            backup.run_backup_if_due(self.data_dir, self.backup_dir)
+        create.assert_not_called()
 
     def test_due_after_interval(self):
         old = datetime.datetime.now() - datetime.timedelta(days=8)
         self._write_state(old.isoformat(timespec="seconds"))
-        run = self._run_patch(_FakeResult(returncode=0))
-        backup.run_backup_if_due(self.data_dir)
-        run.assert_called_once()
+        backup.run_backup_if_due(self.data_dir, self.backup_dir)
+        self.assertEqual(1, len(list(self.backup_dir.glob("MyRecord-data-*.tar.gz"))))
         self.assertTrue(self._state()["last_backup_at"])
 
-    def test_skips_when_script_missing(self):
-        with patch("server.hub.backup._backup_script", return_value=self.data_dir / "nope.sh"):
-            run = self._run_patch()
-            backup.run_backup_if_due(self.data_dir)
-        run.assert_not_called()
-
     def test_failure_records_last_error_without_updating_time(self):
-        run = self._run_patch(_FakeResult(returncode=1, stderr="boom"))
-        backup.run_backup_if_due(self.data_dir)
-        run.assert_called_once()
+        with patch("server.hub.backup.create_backup", side_effect=OSError("disk full")):
+            backup.run_backup_if_due(self.data_dir, self.backup_dir)
         state = self._state()
         self.assertNotIn("last_backup_at", state)
-        self.assertEqual("boom", state["last_error"])
-
-    def test_backup_script_handles_single_quoted_data_dir_on_posix(self):
-        import shutil
-        import subprocess
-        import sys
-
-        if sys.platform == "win32" or shutil.which("bash") is None:
-            self.skipTest("仅在带 bash 的 POSIX 环境验证 backup.sh")
-        with tempfile.TemporaryDirectory() as tmp:
-            srv = Path(tmp) / "srv"
-            deploy = srv / "deploy"
-            deploy.mkdir(parents=True)
-            shutil.copy2(backup._backup_script(), deploy / "backup.sh")
-            (srv / "config.yaml").write_text(
-                "server:\n  data_dir: './custom_data'  # inline comment\n",
-                encoding="utf-8",
-            )
-            data = srv / "custom_data" / "Records"
-            data.mkdir(parents=True)
-            (data / "2026-07-14.md").write_text("# 2026-07-14\n", encoding="utf-8")
-            out_dir = Path(tmp) / "out"
-            res = subprocess.run(
-                ["bash", str(deploy / "backup.sh"), str(out_dir), "2"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(0, res.returncode, res.stderr)
-            archives = list(out_dir.glob("MyRecord-data-*.tar.gz"))
-            self.assertEqual(1, len(archives))
+        self.assertEqual("disk full", state["last_error"])
 
 
 if __name__ == "__main__":

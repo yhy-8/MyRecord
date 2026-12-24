@@ -39,7 +39,7 @@ class ClientCLIUnconfiguredOfflineTests(unittest.TestCase):
             "tag": "",
             "text": "首次本地记录",
         }
-        with patch.object(client_sync, "_state_path", return_value=root / "state.json"), patch.object(
+        with patch.object(
             client_sync, "_outbox_path", return_value=root / "outbox.json"
         ), patch.object(
             client_config,

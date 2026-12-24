@@ -20,8 +20,8 @@ client:
     # - "direct"：不依赖 ~/.ssh/config（强制 -F none），按标准 SSH 显式填写 direct 里的参数
     mode: "config"
 
-    # 服务端实际所在文件夹（即服务器上包含 main.py 的服务目录；
-    # 默认叫 server，如 /root/MyRecord/server；若该文件夹被你重命名，填实际目录路径即可）
+    # 服务端实际所在文件夹（存放 MyRecord-server.pyz 或源码 main.py 的目录，
+    # 如 /home/myrecord；单文件部署支持任意目录名，也可直接填写 MyRecord-server.pyz 路径）
     remote_dir: ""
 
     # ---- 模式 1（mode: "config"）：复用本地 ~/.ssh/config ----

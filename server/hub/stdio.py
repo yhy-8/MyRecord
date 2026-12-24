@@ -104,13 +104,12 @@ class StdioSession:
         rejected = rejected + delete_rejected
         state = self.store.today_state()
         logger.info(
-            "sync_push device=%s entries=%d deletes=%d accepted=%d rejected=%d token=%s",
+            "sync_push device=%s entries=%d deletes=%d accepted=%d rejected=%d",
             device,
             len(entries),
             len(deletes),
             len(accepted),
             len(rejected),
-            state["token"],
         )
         if rejected:
             return {
@@ -129,9 +128,8 @@ class StdioSession:
     def _pull(self, req_id, device: str) -> dict:
         delta = self.store.today_state()
         logger.info(
-            "sync_pull device=%s token=%s entries=%d tombstones=%d",
+            "sync_pull device=%s entries=%d tombstones=%d",
             device,
-            delta["token"],
             len(delta["entries"]),
             len(delta["tombstones"]),
         )

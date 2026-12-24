@@ -1,30 +1,36 @@
-"""数据空间定期备份：由服务端内置调度，免去独立的 systemd 备份单元/定时器。
+"""数据空间定期备份：纯 Python 标准库 tarfile 内置实现，零外部 shell 依赖。
 
-服务端运行期间，后台调度线程每隔 60 秒检查一次是否已达备份周期（默认 7 天），
-到期则以子进程执行 ``server/deploy/backup.sh``，把整个数据空间打成单个 gzip tar
-快照并保留最近 N 份。上次成功备份时间持久化在 data 目录 ``.backup-state.json``；
-服务端停止期间错过的备份会在下次启动后立即补跑（等效于 timer 的 ``Persistent=true``）。
+服务端运行期间，后台调度每隔 60 秒检查一次是否已达备份周期（默认 7 天），
+到期则把整个 data 目录原子打成单个 gzip tar 快照并保留最近 N 份（默认 7 份）。
+上次成功备份时间持久化在 data 目录 ``.backup-state.json``；服务端停止期间错过的
+备份会在下次启动后立即补跑（等效于 systemd timer 的 ``Persistent=true``）。
+也可通过 ``backup`` 子命令随时手动触发。
 """
 
 import datetime
 import json
 import logging
-import subprocess
+import os
+import tarfile
 from pathlib import Path
 
-from .atomic_write import atomic_write
+from .. import config as server_config
 from ..ai.file_lock import FileLock
+from .atomic_write import atomic_write
 
 logger = logging.getLogger(__name__)
 
 BACKUP_INTERVAL_DAYS = 7
+DEFAULT_KEEP = 7
 _BACKUP_STATE_FILE = ".backup-state.json"
 _BACKUP_LOCK_FILE = ".backup.lock"
+_ARCHIVE_PREFIX = "MyRecord-data-"
+_ARCHIVE_SUFFIX = ".tar.gz"
 
 
-def _backup_script() -> Path:
-    """server/deploy/backup.sh（随包位置推导，支持服务端工程改名）。"""
-    return Path(__file__).resolve().parent.parent / "deploy" / "backup.sh"
+def default_backup_dir() -> Path:
+    """默认备份目录：<服务运行根目录>/backups。"""
+    return server_config.server_home() / "backups"
 
 
 def _state_path(data_dir: Path) -> Path:
@@ -58,17 +64,89 @@ def _backup_due(state: dict, now: datetime.datetime) -> bool:
         return True
 
 
-def run_backup_if_due(data_dir: Path) -> None:
-    """若距上次成功备份已达 7 天（或从未备份）则执行一次备份，并记录时间。
+def _next_archive_path(target_dir: Path, now: datetime.datetime) -> Path:
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    base = target_dir / f"{_ARCHIVE_PREFIX}{stamp}{_ARCHIVE_SUFFIX}"
+    if not base.exists():
+        return base
+    seq = 1
+    while True:
+        candidate = target_dir / f"{_ARCHIVE_PREFIX}{stamp}-{seq}{_ARCHIVE_SUFFIX}"
+        if not candidate.exists():
+            return candidate
+        seq += 1
 
-    备份作为子进程（bash backup.sh）运行，与主进程隔离：失败/异常只记录日志、
-    不中断服务；因 ``last_backup_at`` 未更新，下次检查仍视为「到期」而自然重试。
-    backup.sh 自定位于其工程根并读取 config.yaml 的 data_dir，因此不依赖调用目录。
-    """
-    script = _backup_script()
-    if not script.is_file():
-        logger.warning("backup_script_missing path=%s", script)
-        return
+
+def _prune_old_backups(target_dir: Path, keep: int) -> None:
+    archives = [
+        p
+        for p in target_dir.glob(f"{_ARCHIVE_PREFIX}*{_ARCHIVE_SUFFIX}")
+        if p.is_file()
+    ]
+    archives.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    for stale in archives[keep:]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def create_backup(
+    data_dir: Path,
+    backup_dir: Path | None = None,
+    *,
+    keep: int = DEFAULT_KEEP,
+    now: datetime.datetime | None = None,
+) -> Path:
+    """把 data_dir 原子打包为 gzip tar 快照并只保留最近 keep 份。"""
+    source = Path(data_dir).resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"数据目录不存在: {source}")
+    target_dir = (
+        Path(backup_dir).resolve()
+        if backup_dir is not None
+        else default_backup_dir().resolve()
+    )
+    retain = max(1, int(keep))
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    out = _next_archive_path(target_dir, now or datetime.datetime.now())
+    tmp_out = target_dir / f".{out.name}.{os.getpid()}.tmp"
+
+    # 若备份目录恰巧位于数据目录内部，打包时跳过它避免递归自包含。
+    nested_rel: str | None = None
+    if target_dir.is_relative_to(source) and target_dir != source:
+        nested_rel = (Path(source.name) / target_dir.relative_to(source)).as_posix()
+
+    def _filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        if nested_rel and (
+            info.name == nested_rel or info.name.startswith(nested_rel + "/")
+        ):
+            return None
+        return info
+
+    try:
+        with tarfile.open(tmp_out, "w:gz") as tar:
+            tar.add(source, arcname=source.name, filter=_filter)
+        os.replace(tmp_out, out)
+    except Exception:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    _prune_old_backups(target_dir, retain)
+    return out
+
+
+def run_backup_if_due(
+    data_dir: Path,
+    backup_dir: Path | None = None,
+    *,
+    keep: int = DEFAULT_KEEP,
+) -> None:
+    """若距上次成功备份已达 7 天（或从未备份）则执行一次备份，并记录时间。"""
     lock = FileLock.acquire(data_dir / _BACKUP_LOCK_FILE)
     if lock is None:
         return
@@ -77,19 +155,18 @@ def run_backup_if_due(data_dir: Path) -> None:
         now = datetime.datetime.now()
         if not _backup_due(state, now):
             return
-        result = subprocess.run(
-            ["bash", script.as_posix()], capture_output=True, text=True
-        )
-        if result.returncode == 0:
-            state["last_backup_at"] = now.isoformat(timespec="seconds")
-            state.pop("last_error", None)
-            _save_state(data_dir, state)
-            logger.info("backup_completed")
-        else:
-            detail = (result.stderr.strip() or result.stdout.strip() or "未知错误")
+        try:
+            archive = create_backup(data_dir, backup_dir, keep=keep, now=now)
+        except Exception as error:
+            detail = str(error).strip() or error.__class__.__name__
             state["last_error"] = detail
             _save_state(data_dir, state)
             logger.warning("backup_failed error=%s", detail)
+            return
+        state["last_backup_at"] = now.isoformat(timespec="seconds")
+        state.pop("last_error", None)
+        _save_state(data_dir, state)
+        logger.info("backup_completed archive=%s", archive.name)
     except Exception as error:
         logger.warning("backup_cycle_failed error_type=%s", error.__class__.__name__)
     finally:

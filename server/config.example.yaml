@@ -7,8 +7,9 @@
 #   2. 在 `config.yaml` 中填入你的模型 API Key（见下方 model.api_key）。
 #   `config.yaml` 只在服务端本地，不要提交/分享（里面含你的密钥）。
 #
-# 服务端不监听任何网络端口：客户端通过 SSH 调起 `server.main stdio` 同步数据；
-# 常驻进程（`server.main run`）仅负责后台 AI 自动任务与每周自动备份。
+# 服务端不监听任何网络端口：客户端通过 SSH 调起 `stdio` 子命令同步数据；
+# 常驻进程（`run`）仅负责后台 AI 自动任务与每周自动备份。
+# 单文件部署时，将 `config.yaml` 与 `MyRecord-server.pyz` 放在同一目录即可。
 # ==========================================================================
 
 server:
@@ -31,7 +32,7 @@ automation:
   weekly_report: true
   monthly_report: true
 
-# 数据目录（相对本配置文件所在目录 = server/）
+# 数据目录（相对本配置文件所在目录，即 MyRecord-server.pyz 同级目录或 server/）
 diary_dir: "./data/Records"
 analysis_dir: "./data/AnalysisReports"
 log_dir: "./data/Log"
