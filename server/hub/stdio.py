@@ -1,9 +1,12 @@
-"""SSH stdio JSON-Lines 同步会话（零监听端口）。
+"""SSH stdio 单线程 JSON-Lines 同步会话（零监听端口、无后台推送线程）。
 
-客户端通过一条常驻 SSH 子进程拉起 `python -m <pkg>.main stdio`，通过 stdin/stdout
-以 UTF-8 JSON-Lines 协议交互：
+客户端通过一条常驻 SSH 子进程拉起 `python -m <pkg>.main stdio`，按同步“一问一答”
+方式通过 stdin/stdout 交互（每行一条 UTF-8 JSON）：
 
-客户端请求（每行一个 JSON 对象）：
+启动握手帧（服务端立即输出）：
+  {"event": "ready", "version": 1}
+
+客户端请求 → 服务端响应：
   {"id": 1, "op": "ping"}
   {"id": 2, "op": "push", "device": "MK8", "entries": [...], "deletes": [...]}
   {"id": 3, "op": "pull", "device": "MK8"}
@@ -13,16 +16,7 @@
   {"id": 7, "op": "report_file", "device": "MK8", "rel": "Weekly/..."}
   {"id": 8, "op": "status", "device": "MK8"}
 
-服务端响应（每行一个 JSON 对象）：
-  {"id": 1, "ok": true, "data": {...}}
-  {"id": 2, "ok": false, "code": 422, "error": "expired", "data": {...}}
-
-服务端主动推送事件（无 id 字段）：
-  {"event": "ready", "version": 1}
-  {"event": "today_changed", "data": {"token": ..., "entries": [...], "tombstones": [...]}}
-  {"event": "reports_changed"}
-
-纯数据同步 + 只读状态查询，不提供任何远程管理写接口；传输加密与认证完全由 OpenSSH 负责。
+纯数据同步 + 只读状态查询，单线程无锁；加密与鉴权完全由 OpenSSH 负责。
 """
 
 import datetime
@@ -31,10 +25,6 @@ import json
 import logging
 import re
 import sys
-import threading
-from pathlib import Path
-
-from .store import today_utc8
 
 
 logger = logging.getLogger(__name__)
@@ -53,16 +43,8 @@ def _valid_iso_date(value: object) -> bool:
         return False
 
 
-def _stat_sig(path: Path) -> tuple[int, int] | None:
-    try:
-        st = path.stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
-
-
 class StdioSession:
-    """单条 SSH stdio 同步会话：处理 JSON-Lines 请求并监测今天文件与报告变化主动推送。"""
+    """单线程 SSH stdio 同步会话：读取一行 JSON 请求，返回一行 JSON 响应。"""
 
     def __init__(
         self,
@@ -72,21 +54,12 @@ class StdioSession:
         read_report=None,
         automation_status=None,
         status_ai=None,
-        automation_state_path: Path | None = None,
-        watch_interval: float = 1.5,
     ):
         self.store = store
         self.list_reports = list_reports or (lambda kind: [])
         self.read_report = read_report or (lambda rel: None)
         self.automation_status = automation_status or (lambda: {})
         self.status_ai = status_ai or (lambda: {})
-        self.automation_state_path = (
-            Path(automation_state_path) if automation_state_path is not None else None
-        )
-        self.watch_interval = float(watch_interval)
-        self._write_lock = threading.Lock()
-        self._token_lock = threading.Lock()
-        self._last_today_token = self.store.today_state()["token"]
 
     # ---------- 单个请求分发 ----------
 
@@ -116,10 +89,6 @@ class StdioSession:
             logger.exception("stdio_op_error op=%s device=%s", op, device)
             return {"id": req_id, "ok": False, "code": 500, "error": str(error)}
 
-    def _set_last_token(self, token: str) -> None:
-        with self._token_lock:
-            self._last_today_token = token
-
     def _push(self, req_id, device: str, req: dict) -> dict:
         entries = req.get("entries")
         deletes = req.get("deletes")
@@ -134,7 +103,6 @@ class StdioSession:
         accepted = accepted + delete_accepted
         rejected = rejected + delete_rejected
         state = self.store.today_state()
-        self._set_last_token(state["token"])
         logger.info(
             "sync_push device=%s entries=%d deletes=%d accepted=%d rejected=%d token=%s",
             device,
@@ -160,7 +128,6 @@ class StdioSession:
 
     def _pull(self, req_id, device: str) -> dict:
         delta = self.store.today_state()
-        self._set_last_token(delta["token"])
         logger.info(
             "sync_pull device=%s token=%s entries=%d tombstones=%d",
             device,
@@ -269,91 +236,43 @@ class StdioSession:
             },
         }
 
-    # ---------- 协议循环与文件变更推送 ----------
+    # ---------- 单线程请求循环 ----------
 
-    def _emit(self, out_stream, obj: dict) -> bool:
-        line = json.dumps(obj, ensure_ascii=False) + "\n"
-        with self._write_lock:
-            try:
-                out_stream.write(line)
-                out_stream.flush()
-                return True
-            except (BrokenPipeError, OSError, ValueError):
-                return False
-
-    def _watch_loop(self, out_stream, stop_event: threading.Event) -> None:
-        """轻量监测：定期 stat 今天文件与自动任务状态文件，变化时主动推送给客户端。"""
-        last_date = today_utc8()
-        last_today_sig = _stat_sig(self.store.records_dir / f"{last_date}.md")
-        last_auto_sig = (
-            _stat_sig(self.automation_state_path)
-            if self.automation_state_path is not None
-            else None
-        )
-        while not stop_event.wait(self.watch_interval):
-            cur_date = today_utc8()
-            cur_today_sig = _stat_sig(self.store.records_dir / f"{cur_date}.md")
-            if cur_date != last_date or cur_today_sig != last_today_sig:
-                last_date = cur_date
-                last_today_sig = cur_today_sig
-                state = self.store.today_state()
-                with self._token_lock:
-                    changed = state["token"] != self._last_today_token
-                    if changed:
-                        self._last_today_token = state["token"]
-                if changed:
-                    if not self._emit(
-                        out_stream, {"event": "today_changed", "data": state}
-                    ):
-                        return
-            if self.automation_state_path is not None:
-                cur_auto_sig = _stat_sig(self.automation_state_path)
-                if cur_auto_sig != last_auto_sig:
-                    last_auto_sig = cur_auto_sig
-                    if not self._emit(out_stream, {"event": "reports_changed"}):
-                        return
+    @staticmethod
+    def _emit(out_stream, obj: dict) -> bool:
+        try:
+            out_stream.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            out_stream.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
 
     def serve(self, in_stream, out_stream) -> int:
-        """运行 stdio 循环直至 stdin 到达 EOF 或输出管道断开。"""
+        """运行单线程 stdio 循环直至 stdin 到达 EOF 或输出管道断开。"""
         if not self._emit(out_stream, {"event": "ready", "version": 1}):
             return 0
-        stop_event = threading.Event()
-        watcher = None
-        if self.watch_interval > 0:
-            watcher = threading.Thread(
-                target=self._watch_loop,
-                args=(out_stream, stop_event),
-                daemon=True,
-            )
-            watcher.start()
-        try:
-            for raw_line in in_stream:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    req = json.loads(line)
-                except ValueError:
-                    if not self._emit(
-                        out_stream,
-                        {"id": None, "ok": False, "code": 400, "error": "invalid json"},
-                    ):
-                        break
-                    continue
-                if not isinstance(req, dict):
-                    if not self._emit(
-                        out_stream,
-                        {"id": None, "ok": False, "code": 400, "error": "bad request"},
-                    ):
-                        break
-                    continue
-                resp = self.handle_request(req)
-                if not self._emit(out_stream, resp):
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except ValueError:
+                if not self._emit(
+                    out_stream,
+                    {"id": None, "ok": False, "code": 400, "error": "invalid json"},
+                ):
                     break
-        finally:
-            stop_event.set()
-            if watcher is not None:
-                watcher.join(timeout=1.0)
+                continue
+            if not isinstance(req, dict):
+                if not self._emit(
+                    out_stream,
+                    {"id": None, "ok": False, "code": 400, "error": "bad request"},
+                ):
+                    break
+                continue
+            if not self._emit(out_stream, self.handle_request(req)):
+                break
         return 0
 
 
@@ -364,12 +283,10 @@ def serve_stdio(
     read_report=None,
     automation_status=None,
     status_ai=None,
-    automation_state_path: Path | None = None,
-    watch_interval: float = 1.5,
     in_stream=None,
     out_stream=None,
 ) -> int:
-    """入口：接管协议 stdout（把 sys.stdout 重定向到 stderr 防污染）并运行会话。"""
+    """入口：接管协议 stdout（把 sys.stdout 重定向到 stderr 防污染）并运行单线程会话。"""
     redirect_stdout = out_stream is None
     real_in = in_stream if in_stream is not None else sys.stdin
     real_out = out_stream if out_stream is not None else sys.stdout
@@ -383,8 +300,6 @@ def serve_stdio(
             read_report=read_report,
             automation_status=automation_status,
             status_ai=status_ai,
-            automation_state_path=automation_state_path,
-            watch_interval=watch_interval,
         )
         return session.serve(real_in, real_out)
     finally:

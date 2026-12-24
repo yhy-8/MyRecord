@@ -27,7 +27,7 @@ class StdioTokenSemanticsTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self._tmp.name) / "Records")
-        self.session = StdioSession(self.store, watch_interval=0)
+        self.session = StdioSession(self.store)
 
     def tearDown(self):
         self._tmp.cleanup()

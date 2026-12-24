@@ -184,7 +184,7 @@ class ServerMainImportTests(unittest.TestCase):
         self.assertEqual(0, rc)
 
         store = Store(self.data_dir / "Records")
-        self.assertEqual(0, len(store.data["entries"]))
+        self.assertEqual(0, len(store.today_state()["entries"]))
         rendered = (self.data_dir / "Records" / "2024-01-01.md").read_text(encoding="utf-8")
         self.assertEqual(legacy_content, rendered)
         self.assertFalse((self.data_dir / "Records" / "notes.md").exists())

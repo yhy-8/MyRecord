@@ -1,8 +1,9 @@
-"""客户端同步 E2E 测试：真实 Store + 真实 stdio 子进程管道 + 薄客户端 SyncClient。
+"""客户端同步 E2E 测试：真实 Store + 真实单线程 stdio 子进程管道 + 薄客户端 SyncClient。
 
 覆盖：
 - 写后即 push（离线队列 + 立即推送）→ 服务端合并、客户端对账
-- 双设备扇出：A 写入，B 拉取以及 B 收到服务端主动推送的 today_changed 事件
+- 双设备同步：A 写入，B 拉取收到同一条目
+- 离线写入 + 离线 /d 删除 → 上线同步写入墓碑并移入垃圾桶；过期未同步删除自动作废
 - tombstone 防复活：A 删除本地最新一条，B 上线拉取后移除且不推回
 - 多端离线乱序写入收敛时间序、与服务端文件逐字节一致
 - 离线队列保留与上线冲刷、历史日/垃圾桶/报告哈希对账与路径穿越兜底
@@ -48,7 +49,7 @@ def _client_settings(records_dir: Path, analysis_dir: Path) -> dict:
     }
 
 
-def _stdio_subprocess_cmd(data_dir: Path, watch_interval: float = 0.05) -> list[str]:
+def _stdio_subprocess_cmd(data_dir: Path) -> list[str]:
     """拉起本地真实子进程运行 server.hub.stdio（不依赖外部 sshd，完整走真实管道与 JSON-Lines）。"""
     script = "\n".join(
         [
@@ -72,11 +73,7 @@ def _stdio_subprocess_cmd(data_dir: Path, watch_interval: float = 0.05) -> list[
             "    t = (base / rel).resolve()",
             "    return t.read_text(encoding='utf-8') if t.is_relative_to(b) and t.is_file() else None",
             "store = Store(data / 'Records')",
-            (
-                "raise SystemExit(serve_stdio(store, list_reports=list_reports, "
-                "read_report=read_report, automation_state_path=base / '.automation-state.json', "
-                f"watch_interval={watch_interval!r}))"
-            ),
+            "raise SystemExit(serve_stdio(store, list_reports=list_reports, read_report=read_report))",
         ]
     )
     return [sys.executable, "-u", "-c", script]
@@ -102,8 +99,8 @@ class ClientSyncE2ETestBase(unittest.TestCase):
         client_config.load = self._real_config_load
         client_identity.device_name = self._real_device_name
 
-    def _online_provider(self, watch_interval: float = 0.05):
-        cmd = _stdio_subprocess_cmd(self._data, watch_interval=watch_interval)
+    def _online_provider(self):
+        cmd = _stdio_subprocess_cmd(self._data)
         return lambda: (cmd, "ssh test-srv", "ssh test-srv")
 
     @staticmethod
@@ -116,7 +113,7 @@ class ClientSyncE2ETestBase(unittest.TestCase):
         ]
         return lambda: (cmd, "ssh offline-srv", "ssh offline-srv")
 
-    def _new_client(self, device: str, root: Path, *, online: bool = True, watch_interval: float = 0.05):
+    def _new_client(self, device: str, root: Path, *, online: bool = True):
         records = root / "Records"
         analysis = root / "AnalysisReports"
         state = root / "state"
@@ -133,7 +130,7 @@ class ClientSyncE2ETestBase(unittest.TestCase):
         ]
         for p in patches:
             p.start()
-        provider = self._online_provider(watch_interval) if online else self._offline_provider()
+        provider = self._online_provider() if online else self._offline_provider()
         client = SyncClient(command_provider=provider)
         self._clients.append(client)
         return client, patches
@@ -186,24 +183,35 @@ class FanoutBetweenDevicesTest(ClientSyncE2ETestBase):
         finally:
             self._stop(pb, client_b)
 
-    def test_device_b_receives_server_push_event(self):
-        root_b = _tmp_dir("cli-push-b-")
-        client_b, pb = self._new_client(self.device_b, root_b, watch_interval=0.05)
+    def test_offline_write_then_offline_delete_syncs_tombstone_and_trash(self):
+        """离线写入后又离线 /d 删除：上线后服务端仅写入墓碑并将正文入垃圾桶，不留下正文。"""
+        root_a = _tmp_dir("cli-offdel-")
+        entry = self._entry(self.device_a, 7, 1717200050, "离线建后又删")
+        offline, po = self._new_client(self.device_a, root_a, online=False)
         try:
-            client_b.pull()  # 建立持久管道
-            # 外部写入（模拟另一台设备通过另一条 SSH 会话写入服务端）
-            self.store.append_entries(
-                self.device_a,
-                [self._entry(self.device_a, 9, 1717200050, "跨SSH实时推送")],
-            )
-            event = client_b.wait_event(timeout=3.0)
-            self.assertIsNotNone(event)
-            self.assertEqual("today_changed", event["event"])
-            client_b.apply_push_delta(event["data"])
-            content = (root_b / "Records" / f"{_TODAY}.md").read_text(encoding="utf-8")
-            self.assertIn("跨SSH实时推送", content)
+            journal.append_record(entry)
+            offline.enqueue(entry)
+            latest = journal.latest_local_entry(_TODAY)
+            self.assertEqual(entry["entry_id"], latest["entry_id"])
+            self.assertTrue(journal.delete_record(latest))
+            offline.enqueue_delete(latest)
+            # 待推条目已合并移除，只保留删除操作
+            self.assertEqual([], sync._load_outbox())
+            self.assertEqual([entry["entry_id"]], [d["entry_id"] for d in sync._load_deletes()])
         finally:
-            self._stop(pb, client_b)
+            self._stop(po, offline)
+
+        online, pa = self._new_client(self.device_a, root_a, online=True)
+        try:
+            online.full_sync()
+            state = self.store.today_state()
+            self.assertEqual([], state["entries"])
+            self.assertEqual([entry["entry_id"]], [t["entry_id"] for t in state["tombstones"]])
+            trash = (self.store.records_dir / "trash.md").read_text(encoding="utf-8")
+            self.assertIn("离线建后又删", trash)
+            self.assertEqual([], sync._load_deletes())
+        finally:
+            self._stop(pa, online)
 
 
 class TombstoneAntiResurrectionTest(ClientSyncE2ETestBase):
@@ -309,11 +317,9 @@ class MultiClientConsistencyTest(ClientSyncE2ETestBase):
                 {"entry_id": "1717200120", "date": _TODAY, "ts": 1717200120, "tag": "", "text": "晚"},
             ],
         )
-        self.store.append_entries(
-            self.device_b,
-            [{"entry_id": "1717200060", "date": _TODAY, "ts": 1717200060, "tag": "", "text": "中"}],
-        )
-        self.store.tombstone("1717200060", self.device_b)
+        mid = {"entry_id": "1717200060", "date": _TODAY, "ts": 1717200060, "tag": "", "text": "中"}
+        self.store.append_entries(self.device_b, [mid])
+        self.store.apply_deletes(self.device_b, [{"entry_id": "1717200060", "date": _TODAY, "entry": mid}])
         client, pat = self._new_client(self.device_a, root)
         try:
             client.full_sync()

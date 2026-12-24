@@ -1,24 +1,23 @@
-"""客户端同步：基于常驻 SSH stdio 管道（JSON-Lines）的自动对账、离线队列与事件推送。
+"""客户端同步：基于单条常驻 SSH stdio 管道（同步一问一答 JSON-Lines）的自动对账与离线队列。
 
 同步模型：
-- 客户端只维护**一条常驻 SSH 子进程**（兼容 Windows / Linux / macOS / Termux，
-  不依赖 Windows 不支持的 ControlMaster），通过 stdin/stdout 与服务端 `stdio` 子命令交互。
+- 客户端只维护**一条常驻 SSH 子进程**，按同步“一问一答”收发 JSON-Lines（无异步多路复用、
+  无服务端推送事件线程，兼容 Windows / Linux / macOS / Termux）。
 - 认证与加密完全交给 OpenSSH：支持 ``mode: "config"``（复用本地 ``~/.ssh/config``）与
   ``mode: "direct"``（显式 host/port/user/identity，强制 ``-F none``）两种独立模式。
-- 记录写入与删除只做本地落盘 + 非阻塞入队（``enqueue`` / ``enqueue_delete``），
-  由后台推送线程（``flush_pending_loop``）冲刷；后台接收线程等待服务端推送事件
-  （``today_changed`` / ``reports_changed``），断线自动重连并完整对账。
+- 记录写入与离线 ``/d`` 删除只做本地立即落盘 + 非阻塞入队（``enqueue`` / ``enqueue_delete``），
+  由唯一后台线程（``background_sync_loop``）负责离线重连完整对账与队列冲刷；在线空闲时零流量。
 """
 
 import collections
 import hashlib
 import json
 import logging
-import queue
 import re
 import shlex
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from . import config, identity, journal
@@ -43,8 +42,6 @@ class ConfigError(SyncError):
 
 
 def _state_path() -> Path:
-    # 以 config.yaml 所在目录为持久化基准：打包 exe 时该目录为 exe 同级（非临时 _MEIPASS），
-    # 避免状态文件随进程退出被丢弃。
     return config.config_path().parent / "state.json"
 
 
@@ -245,53 +242,31 @@ def _classify_ssh_error(stderr: str, manual_hint: str) -> str:
     return "SSH 连接已断开"
 
 
-# ---------- 常驻 SSH 传输管道 ----------
-
-
-class _PendingCall:
-    def __init__(self):
-        self.event = threading.Event()
-        self.response: dict | None = None
-        self.error: Exception | None = None
+# ---------- 单连接同步一问一答 SSH 传输 ----------
 
 
 class SSHTransport:
-    """维护单条常驻 SSH（或自定义 stdio 命令）子进程，提供请求/响应与事件推送。"""
+    """维护单条常驻 SSH 子进程，以单锁串行“写一行 JSON → 读一行 JSON”交互。"""
 
     def __init__(self, command_provider):
         """``command_provider`` 返回 ``(argv, display_target, manual_hint)``。"""
         self._command_provider = command_provider
-        self._conn_lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._pending_lock = threading.Lock()
+        self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=32)
         self._stderr_thread: threading.Thread | None = None
-        self._stdout_thread: threading.Thread | None = None
-        self._ready_event = threading.Event()
-        self._connected = False
         self._next_id = 0
-        self._pending: dict[int, _PendingCall] = {}
-        self._events: queue.Queue[dict] = queue.Queue()
         self._manual_hint = ""
 
     @property
     def is_connected(self) -> bool:
         proc = self._proc
-        return self._connected and proc is not None and proc.poll() is None
+        return proc is not None and proc.poll() is None
 
     def _stderr_text(self) -> str:
         return "\n".join(self._stderr_lines)
 
-    def _fail_all_pending(self, error: Exception) -> None:
-        with self._pending_lock:
-            waiting = list(self._pending.values())
-            self._pending.clear()
-        for call in waiting:
-            call.error = error
-            call.event.set()
-
-    def _read_stderr(self, stream) -> None:
+    def _drain_stderr(self, stream) -> None:
         try:
             for line in stream:
                 cleaned = line.rstrip("\r\n")
@@ -300,166 +275,37 @@ class SSHTransport:
         except (OSError, ValueError):
             pass
 
-    def _read_stdout(self, proc: subprocess.Popen) -> None:
-        was_ready = False
-        banner_skipped = 0
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _readline(self, proc: subprocess.Popen, timeout: float) -> tuple[str, bool]:
+        """跨平台带超时的单行读取（兼容 Windows 管道，不依赖 select）。"""
+        timed_out = threading.Event()
+
+        def on_timeout():
+            timed_out.set()
+            self._terminate_proc(proc)
+
+        timer = threading.Timer(max(0.05, timeout), on_timeout)
+        timer.daemon = True
+        timer.start()
         try:
             assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except ValueError:
-                    if not was_ready and banner_skipped < _MAX_BANNER_LINES:
-                        banner_skipped += 1
-                        continue
-                    logger.debug("ssh_stdio_non_json line=%r", line[:80])
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                if not was_ready:
-                    if msg.get("event") == "ready":
-                        was_ready = True
-                        self._connected = True
-                        self._ready_event.set()
-                        continue
-                    # 兼容未先发 ready 的极端情形，不丢弃合法响应。
-                    if "id" in msg:
-                        was_ready = True
-                        self._connected = True
-                        self._ready_event.set()
-                if "id" in msg and msg["id"] is not None:
-                    with self._pending_lock:
-                        call = self._pending.pop(msg["id"], None)
-                    if call is not None:
-                        call.response = msg
-                        call.event.set()
-                elif "event" in msg:
-                    self._events.put(msg)
+            line = proc.stdout.readline()
         except (OSError, ValueError):
-            pass
+            line = ""
         finally:
-            self._connected = False
-            self._ready_event.set()
-            if self._stderr_thread is not None:
-                self._stderr_thread.join(timeout=0.3)
-            reason = _classify_ssh_error(self._stderr_text(), self._manual_hint)
-            self._fail_all_pending(SyncError(reason))
-            if was_ready:
-                self._events.put({"event": "disconnected", "error": reason})
-
-    def ensure_connected(self, timeout: float = _HANDSHAKE_TIMEOUT) -> None:
-        with self._conn_lock:
-            if self.is_connected:
-                return
-            self._close_locked()
-            argv, _target, manual_hint = self._command_provider()
-            self._manual_hint = manual_hint
-            self._stderr_lines.clear()
-            self._ready_event = threading.Event()
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                )
-            except FileNotFoundError as error:
-                raise SyncError(
-                    "本机未找到 ssh 命令，请先安装或启用 OpenSSH 客户端"
-                ) from error
-            except OSError as error:
-                raise SyncError(f"无法启动 SSH 进程：{error}") from error
-
-            self._proc = proc
-            self._stderr_thread = threading.Thread(
-                target=self._read_stderr, args=(proc.stderr,), daemon=True
-            )
-            self._stdout_thread = threading.Thread(
-                target=self._read_stdout, args=(proc,), daemon=True
-            )
-            self._stderr_thread.start()
-            self._stdout_thread.start()
-
-            ready = self._ready_event.wait(timeout=timeout)
-            if not ready or not self.is_connected:
-                self._close_locked()
-                if self._stderr_thread is not None:
-                    self._stderr_thread.join(timeout=0.3)
-                if not ready:
-                    detail = self._stderr_text().strip()
-                    reason = (
-                        _classify_ssh_error(detail, self._manual_hint)
-                        if detail
-                        else "SSH 握手超时（请检查网络、免密配置与 ssh.remote_dir）"
-                    )
-                else:
-                    reason = _classify_ssh_error(self._stderr_text(), self._manual_hint)
-                raise SyncError(reason)
-
-    def request(
-        self,
-        op: str,
-        payload: dict | None = None,
-        *,
-        device: str = "",
-        timeout: float = _DEFAULT_REQUEST_TIMEOUT,
-    ) -> dict:
-        self.ensure_connected()
-        call = _PendingCall()
-        with self._pending_lock:
-            self._next_id += 1
-            req_id = self._next_id
-            self._pending[req_id] = call
-
-        msg = {"id": req_id, "op": op, "device": device}
-        if payload:
-            msg.update(payload)
-        line = json.dumps(msg, ensure_ascii=False) + "\n"
-
-        with self._write_lock:
-            proc = self._proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                with self._pending_lock:
-                    self._pending.pop(req_id, None)
-                self.close()
-                raise SyncError("SSH 连接已断开")
-            try:
-                proc.stdin.write(line)
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError) as error:
-                with self._pending_lock:
-                    self._pending.pop(req_id, None)
-                self.close()
-                raise SyncError(f"SSH 写入失败：{error}") from error
-
-        if not call.event.wait(timeout=timeout):
-            with self._pending_lock:
-                self._pending.pop(req_id, None)
-            self.close()
-            raise SyncError("服务端响应超时，SSH 连接已重置")
-        if call.error is not None:
-            raise call.error
-        if call.response is None:
-            raise SyncError("服务端未返回有效响应")
-        return call.response
-
-    def wait_event(self, timeout: float = 5.0) -> dict | None:
-        try:
-            return self._events.get(timeout=timeout)
-        except queue.Empty:
-            return None
+            timer.cancel()
+        return line, timed_out.is_set()
 
     def _close_locked(self) -> None:
         proc = self._proc
         self._proc = None
-        self._connected = False
         if proc is None:
             return
         try:
@@ -472,8 +318,8 @@ class SSHTransport:
                 proc.terminate()
                 proc.wait(timeout=2.0)
             except Exception:
+                self._terminate_proc(proc)
                 try:
-                    proc.kill()
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
@@ -483,11 +329,141 @@ class SSHTransport:
                     stream.close()
             except OSError:
                 pass
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=0.3)
+            self._stderr_thread = None
+
+    def _ensure_connected_locked(self, timeout: float = _HANDSHAKE_TIMEOUT) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._close_locked()
+        argv, _target, manual_hint = self._command_provider()
+        self._manual_hint = manual_hint
+        self._stderr_lines.clear()
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except FileNotFoundError as error:
+            raise SyncError("本机未找到 ssh 命令，请先安装或启用 OpenSSH 客户端") from error
+        except OSError as error:
+            raise SyncError(f"无法启动 SSH 进程：{error}") from error
+
+        self._proc = proc
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(proc.stderr,), daemon=True
+        )
+        self._stderr_thread.start()
+
+        # 等待服务端握手帧 `{"event": "ready"}`，忽略远端 shell 启动脚本可能输出的非 JSON 杂讯。
+        deadline = time.monotonic() + timeout
+        skipped = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._close_locked()
+                detail = self._stderr_text().strip()
+                raise SyncError(
+                    _classify_ssh_error(detail, self._manual_hint)
+                    if detail
+                    else "SSH 握手超时（请检查网络、免密配置与 ssh.remote_dir）"
+                )
+            raw_line, timed_out = self._readline(proc, remaining)
+            if timed_out:
+                self._close_locked()
+                detail = self._stderr_text().strip()
+                raise SyncError(
+                    _classify_ssh_error(detail, self._manual_hint)
+                    if detail
+                    else "SSH 握手超时（请检查网络、免密配置与 ssh.remote_dir）"
+                )
+            if not raw_line:
+                self._close_locked()
+                raise SyncError(_classify_ssh_error(self._stderr_text(), self._manual_hint))
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                skipped += 1
+                if skipped > _MAX_BANNER_LINES:
+                    self._close_locked()
+                    raise SyncError("远端输出了过多非协议文本，无法建立同步会话")
+                continue
+            if isinstance(msg, dict) and msg.get("event") == "ready":
+                return proc
+
+    def ensure_connected(self, timeout: float = _HANDSHAKE_TIMEOUT) -> None:
+        with self._lock:
+            self._ensure_connected_locked(timeout=timeout)
+
+    def _roundtrip_locked(
+        self, proc: subprocess.Popen, req_id: int, line: str, timeout: float
+    ) -> dict:
+        assert proc.stdin is not None
+        proc.stdin.write(line)
+        proc.stdin.flush()
+        raw_line, timed_out = self._readline(proc, timeout)
+        if timed_out:
+            self._close_locked()
+            raise SyncError("服务端响应超时，SSH 连接已重置")
+        if not raw_line:
+            self._close_locked()
+            raise SyncError(_classify_ssh_error(self._stderr_text(), self._manual_hint))
+        try:
+            resp = json.loads(raw_line)
+        except ValueError as error:
+            self._close_locked()
+            raise SyncError("服务端返回了无效 JSON，SSH 连接已重置") from error
+        if not isinstance(resp, dict) or resp.get("id") != req_id:
+            self._close_locked()
+            raise SyncError("服务端响应序号不匹配，SSH 连接已重置")
+        return resp
+
+    def request(
+        self,
+        op: str,
+        payload: dict | None = None,
+        *,
+        device: str = "",
+        timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+    ) -> dict:
+        with self._lock:
+            self._next_id += 1
+            req_id = self._next_id
+            msg = {"id": req_id, "op": op, "device": device}
+            if payload:
+                msg.update(payload)
+            line = json.dumps(msg, ensure_ascii=False) + "\n"
+
+            was_connected = self._proc is not None and self._proc.poll() is None
+            proc = self._ensure_connected_locked()
+            try:
+                return self._roundtrip_locked(proc, req_id, line, timeout)
+            except (BrokenPipeError, OSError, SyncError):
+                # 复用旧连接时若远端已静默断开，自动重建一次管道重试（全部操作按 id 幂等）。
+                if not was_connected:
+                    self._close_locked()
+                    raise
+                self._close_locked()
+                proc = self._ensure_connected_locked()
+                try:
+                    return self._roundtrip_locked(proc, req_id, line, timeout)
+                except (BrokenPipeError, OSError) as error:
+                    self._close_locked()
+                    raise SyncError(f"SSH 通信失败：{error}") from error
 
     def close(self) -> None:
-        with self._conn_lock:
+        with self._lock:
             self._close_locked()
-        self._fail_all_pending(SyncError("SSH 连接已关闭"))
 
 
 # ---------- 同步客户端 ----------
@@ -498,13 +474,13 @@ class SyncClient:
         """构造同步客户端。
 
         默认按 ``client/config.yaml`` 的 ``client.ssh`` 组装本机 ``ssh`` 命令；
-        测试可传入自定义 ``command_provider``（如直接拉起本地 ``server.main stdio``）。
+        测试可传入自定义 ``command_provider``。
         """
         self._command_provider = command_provider or self._default_command_provider
         self._transport = transport or SSHTransport(self._command_provider)
-        # 入队信号：输入线程 enqueue 后唤醒后台推送线程，输入线程绝不做网络 I/O。
+        # 入队信号：输入线程 enqueue / enqueue_delete 后唤醒后台线程，输入线程绝不做网络 I/O。
         self._outbox_event = threading.Event()
-        # 串行化 full_sync 与后台推送（两者都会 send_pending），避免并发重复推送。
+        # 串行化 full_sync 与 send_pending，避免并发重复冲刷。
         self._sync_lock = threading.Lock()
 
     @staticmethod
@@ -560,13 +536,7 @@ class SyncClient:
     # ---------- 连接探测 ----------
 
     def probe(self) -> dict:
-        """探测 SSH 配置与连通性。
-
-        返回 ``{connected, configured, target, error}``：
-        - configured=False：``client/config.yaml`` 的 SSH 配置缺失或不合法。
-        - configured=True, connected=False：配置完整但 SSH 握手/认证/网络失败。
-        - connected=True：SSH 通道与远端 ``stdio`` 握手就绪。
-        """
+        """探测 SSH 配置与连通性，返回 ``{connected, configured, target, error}``。"""
         try:
             _argv, display, _hint = self._command_provider()
         except ConfigError as error:
@@ -601,15 +571,7 @@ class SyncClient:
             journal.apply_delta(entries, tombstones)
             _save_state(str(delta.get("token", _read_state())))
 
-    def apply_push_delta(self, delta: dict) -> None:
-        """应用服务端主动推送的今天变更事件。"""
-        if isinstance(delta, dict):
-            self._apply_delta(delta)
-
-    def wait_event(self, timeout: float = 5.0) -> dict | None:
-        return self._transport.wait_event(timeout=timeout)
-
-    # ---------- push / 离线队列 ----------
+    # ---------- push / 离线队列（含离线删除） ----------
 
     def _store_in_outbox(self, entry: dict) -> None:
         """把条目写入离线队列（本地、快速，不做任何网络 I/O）。"""
@@ -628,16 +590,29 @@ class SyncClient:
             _save_outbox(outbox, deletes)
 
     def _store_delete_in_outbox(self, delete: dict) -> None:
-        """把一条删除（墓碑 + 被删正文）写入离线队列（本地、快速，不联网）。"""
+        """把一条离线删除（墓碑 + 被删正文）写入离线队列（仅今天，不做网络 I/O）。
+
+        若该条仍滞留在本地待推 ``entries`` 中，同时将其从 ``entries`` 移除，仅推送删除
+        （服务端 ``apply_deletes`` 会据此写墓碑并把正文送入垃圾桶）。
+        """
         with file_lock(_outbox_path()):
             outbox = _load_outbox()
             deletes = _load_deletes()
-            if not any(d.get("entry_id") == delete["entry_id"] for d in deletes):
-                deletes.append(delete)
+            if delete.get("date") == journal.today_utc8():
+                entry_id = delete["entry_id"]
+                outbox = [e for e in outbox if e.get("entry_id") != entry_id]
+                if not any(d.get("entry_id") == entry_id for d in deletes):
+                    deletes.append(delete)
+            else:
+                logger.warning(
+                    "delete_expired skip entry_id=%s date=%s",
+                    delete.get("entry_id"),
+                    delete.get("date"),
+                )
             _save_outbox(outbox, deletes)
 
     def enqueue_delete(self, entry: dict) -> None:
-        """本地入队一条删除并唤醒后台推送线程（**不联网、不阻塞**）。"""
+        """本地入队一条删除并唤醒后台同步线程（**离线可用、不阻塞**）。"""
         self._store_delete_in_outbox(
             {
                 "entry_id": entry["entry_id"],
@@ -648,20 +623,45 @@ class SyncClient:
         self._outbox_event.set()
 
     def enqueue(self, entry: dict) -> None:
-        """本地入队并唤醒后台推送线程（**不联网、不阻塞**）。"""
+        """本地入队并唤醒后台同步线程（**不联网、不阻塞**）。"""
         self._store_in_outbox(entry)
         self._outbox_event.set()
 
-    def flush_pending_loop(self, interval: float = 5.0) -> None:
-        """后台推送循环：入队即推；失败则每 interval 秒重试（直到成功或过期作废）。"""
+    @staticmethod
+    def _has_outbox_items() -> bool:
+        return bool(_load_outbox() or _load_deletes())
+
+    def background_sync_loop(
+        self, *, initial_synced: bool = False, interval: float = 5.0
+    ) -> None:
+        """唯一后台同步线程：
+        - 未同步（启动离线或中途断线）：每隔 interval 秒尝试重连并完整对账（full_sync）；
+        - 已同步：在线空闲时零网络流量，有新记录/删除入队时立即冲刷离线队列（失败则转入重连）。
+        """
+        synced = initial_synced
         while True:
+            if not synced:
+                try:
+                    self.run_full_sync()
+                    synced = True
+                except Exception as error:  # noqa: BLE001 - 后台线程必须自愈，绝不退出
+                    logger.debug("background_full_sync_failed error=%s", error)
+                    time.sleep(interval)
+                continue
             self._outbox_event.wait(timeout=interval)
             self._outbox_event.clear()
+            if not self._has_outbox_items():
+                continue
             try:
                 with self._sync_lock:
                     self.send_pending()
-            except Exception as error:  # noqa: BLE001 - 后台线程必须自愈，绝不退出
-                logger.debug("flush_pending_failed error=%s", error)
+            except Exception as error:  # noqa: BLE001
+                logger.debug("background_push_failed error=%s", error)
+                synced = False
+
+    def flush_pending_loop(self, interval: float = 5.0) -> None:
+        """兼容入口：等价于从已同步态启动后台推送循环。"""
+        self.background_sync_loop(initial_synced=True, interval=interval)
 
     def push_new(self, entry: dict) -> None:
         """先把条目写入 outbox，再尝试立即 push。离线则留在队列。"""
@@ -728,7 +728,7 @@ class SyncClient:
         self.sync_reports()
 
     def run_full_sync(self) -> None:
-        """与后台推送循环互斥地做一次完整同步。"""
+        """与后台推送互斥地做一次完整同步。"""
         with self._sync_lock:
             self.full_sync()
 

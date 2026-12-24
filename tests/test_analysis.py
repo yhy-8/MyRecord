@@ -101,8 +101,20 @@ class AnalysisWorkflowTests(unittest.TestCase):
 
     def test_summary_only_replaces_summary_region(self):
         diary = self.write_diary("2026-07-14")
-        _, success = orchestrator.summarize_diary("2026-07-14", {"name": "mock"})
+        seen_kwargs = []
+
+        def spy_call(prompt, model_cfg, **kwargs):
+            seen_kwargs.append(kwargs)
+            return "测试总结", True
+
+        with patch.object(orchestrator, "call_ai", side_effect=spy_call):
+            _, success = orchestrator.summarize_diary(
+                "2026-07-14", {"name": "mock", "reasoning_effort": "high"}
+            )
         self.assertTrue(success)
+        # 日总结不再硬编码关闭 thinking，与其他 AI 任务统一走配置
+        self.assertNotIn("thinking", seen_kwargs[0])
+        self.assertGreaterEqual(seen_kwargs[0]["max_tokens"], 16384)
         content = diary.read_text(encoding="utf-8")
         self.assertIn("<summary>\n测试总结\n</summary>", content)
         self.assertIn("我开始重视记录是否可以验证", content)

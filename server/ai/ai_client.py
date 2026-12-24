@@ -141,19 +141,19 @@ def call_ai(
     is_deepseek = (
         urlsplit(api_url).hostname or ""
     ).casefold() == "api.deepseek.com"
-    if "temperature" in model_config and not (is_deepseek and thinking is True):
+    reasoning_effort = str(model_config.get("reasoning_effort") or "").strip()
+    thinking_enabled = bool(reasoning_effort) if thinking is None else bool(thinking)
+    if "temperature" in model_config and not (is_deepseek and thinking_enabled):
         payload["temperature"] = model_config["temperature"]
     effective_max_tokens = (
         max_tokens if max_tokens is not None else model_config.get("max_tokens")
     )
     if effective_max_tokens is not None:
         payload["max_tokens"] = effective_max_tokens
-    if is_deepseek and thinking is not None:
-        payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-    if thinking is True:
-        reasoning_effort = str(model_config.get("reasoning_effort") or "").strip()
-        if reasoning_effort:
-            payload["reasoning_effort"] = reasoning_effort
+    if is_deepseek and (thinking is not None or reasoning_effort):
+        payload["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
+    if thinking_enabled and reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     if structured_output and model_config.get("json_mode", False):
         payload["response_format"] = {"type": "json_object"}
 

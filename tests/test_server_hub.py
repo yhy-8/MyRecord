@@ -1,15 +1,13 @@
-"""服务端 hub 测试：Store 文件权威存储、tombstone/trash、render、SSH stdio 同步会话。
+"""服务端 hub 测试：Store 磁盘权威存储（无内存缓存）、apply_deletes/trash、render、单线程 stdio。
 
 **唯一可写窗口 = “今天”（UTC+8 自然日）**。历史日只读、以整文件为准；
-客户端只能推送 date == 今天的条目，服务端拒绝历史日（code 422）。
+客户端只能推送 date == 今天的条目与删除，服务端拒绝历史日（code 422）。
 """
 
 import datetime
 import io
 import json
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -34,8 +32,9 @@ def _today_ts(hour=12, minute=0, second=0) -> int:
 
 
 class StoreTest(unittest.TestCase):
-    def test_append_dedupe(self):
-        store = Store(_tmp_records_dir())
+    def test_append_dedupe_and_immediate_disk_write(self):
+        records_dir = _tmp_records_dir()
+        store = Store(records_dir)
         entries = [
             {"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "hello"},
             {"entry_id": "b-1", "date": _today(), "ts": _today_ts(9), "tag": "", "text": "world"},
@@ -43,10 +42,11 @@ class StoreTest(unittest.TestCase):
         accepted, rejected = store.append_entries("a", entries)
         self.assertEqual(accepted, ["a-1", "b-1"])
         self.assertEqual(rejected, [])
-        self.assertEqual(len(store.data["entries"]), 2)
+        self.assertTrue((records_dir / f"{_today()}.md").is_file())
+        self.assertEqual(2, len(store.today_state()["entries"]))
         accepted2, _ = store.append_entries("a", [entries[0]])
         self.assertEqual(accepted2, ["a-1"])
-        self.assertEqual(len(store.data["entries"]), 2)
+        self.assertEqual(2, len(store.today_state()["entries"]))
 
     def test_append_rejects_history_date(self):
         store = Store(_tmp_records_dir())
@@ -56,7 +56,7 @@ class StoreTest(unittest.TestCase):
         )
         self.assertEqual(accepted, [])
         self.assertEqual(rejected, ["old-1"])
-        self.assertEqual(store.data["entries"], {})
+        self.assertEqual([], store.today_state()["entries"])
 
     def test_append_rejects_whole_batch_when_any_expired(self):
         store = Store(_tmp_records_dir())
@@ -69,7 +69,7 @@ class StoreTest(unittest.TestCase):
         )
         self.assertEqual(accepted, [])
         self.assertEqual(rejected, ["old-1"])
-        self.assertEqual(store.data["entries"], {})
+        self.assertEqual([], store.today_state()["entries"])
 
     def test_pull_returns_full_today_regardless_of_token(self):
         store = Store(_tmp_records_dir())
@@ -77,64 +77,26 @@ class StoreTest(unittest.TestCase):
             "a", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "x"}]
         )
         first = store.pull("")
-        self.assertEqual([e["entry_id"] for e in first["entries"]], ["a-1"])
+        self.assertEqual(["a-1"], [e["entry_id"] for e in first["entries"]])
         again = store.pull("any-token")
-        self.assertEqual([e["entry_id"] for e in again["entries"]], ["a-1"])
-
-    def test_wait_for_change_timeout_returns_empty_delta(self):
-        store = Store(_tmp_records_dir())
-        store.append_entries(
-            "a", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "x"}]
-        )
-        token = store.today_state()["token"]
-        delta = store.wait_for_change(token, timeout=0.05)
-        self.assertEqual(delta["entries"], [])
-        self.assertEqual(delta["tombstones"], [])
-        delta = store.wait_for_change("", timeout=0.05)
-        self.assertEqual([e["entry_id"] for e in delta["entries"]], ["a-1"])
-
-    def test_tombstone_moves_to_trash(self):
-        records_dir = _tmp_records_dir()
-        store = Store(records_dir)
-        store.append_entries(
-            "a", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "secret"}]
-        )
-        ok = store.tombstone("a-1", "a")
-        self.assertTrue(ok)
-        self.assertNotIn("a-1", store.data["entries"])
-        self.assertIn("a-1", store.data["tombstones"])
-        trash = (records_dir / "trash.md").read_text(encoding="utf-8")
-        self.assertIn("myrecord-time:a-1", trash)
-        self.assertIn("secret", trash)
-
-    def test_tombstone_rejects_missing_or_history(self):
-        store = Store(_tmp_records_dir())
-        self.assertFalse(store.tombstone("old-1", "a"))
-
-    def test_tombstone_preserves_original_entry_ts(self):
-        store = Store(_tmp_records_dir())
-        ts = _today_ts(9)
-        store.append_entries("a", [{"entry_id": str(ts), "date": _today(), "ts": ts, "tag": "", "text": "x"}])
-        store.tombstone(str(ts), "a")
-        tomb = store.data["tombstones"][str(ts)]
-        self.assertEqual(ts, tomb["entry_ts"])
+        self.assertEqual(["a-1"], [e["entry_id"] for e in again["entries"]])
 
     def test_append_entries_does_not_resurrect_tombstoned(self):
         store = Store(_tmp_records_dir())
-        store.append_entries(
-            "a", [{"entry_id": "x-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "将被删"}]
-        )
-        store.tombstone("x-1", "a")
-        accepted, _ = store.append_entries(
-            "a", [{"entry_id": "x-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "将被删"}]
-        )
+        entry = {"entry_id": "x-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "将被删"}
+        store.append_entries("a", [entry])
+        store.apply_deletes("a", [{"entry_id": "x-1", "date": _today(), "entry": entry}])
+        accepted, _ = store.append_entries("a", [entry])
         self.assertIn("x-1", accepted)
-        self.assertNotIn("x-1", store.data["entries"])
-        self.assertIn("x-1", store.data["tombstones"])
+        snap = store.snapshot()
+        self.assertNotIn("x-1", snap["entries"])
+        self.assertIn("x-1", snap["tombstones"])
 
-    def test_store_creates_no_state_json(self):
+    def test_store_has_no_memory_cache_or_state_json(self):
         records_dir = _tmp_records_dir()
         store = Store(records_dir)
+        self.assertFalse(hasattr(store, "data"))
+        self.assertFalse(hasattr(store, "wait_for_change"))
         store.append_entries(
             "MK8", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "hello"}]
         )
@@ -151,7 +113,7 @@ class StoreTest(unittest.TestCase):
             "vivo", [{"entry_id": "1000", "date": _today(), "ts": 1000, "tag": "", "text": "被改"}]
         )
         self.assertIn("1000", accepted)
-        self.assertEqual("原始", store.data["entries"]["1000"]["text"])
+        self.assertEqual("原始", store.snapshot()["entries"]["1000"]["text"])
 
     def test_append_normalizes_path_traversal_date(self):
         store = Store(_tmp_records_dir())
@@ -160,23 +122,25 @@ class StoreTest(unittest.TestCase):
             [{"entry_id": "x-1", "date": "../../escape", "ts": _today_ts(8), "tag": "", "text": "hi"}],
         )
         self.assertIn("x-1", accepted)
-        self.assertEqual(_today(), store.data["entries"]["x-1"]["date"])
+        self.assertEqual(_today(), store.snapshot()["entries"]["x-1"]["date"])
         self.assertFalse((store.records_dir.parent / "escape.md").exists())
 
 
 class StoreDeleteTest(unittest.TestCase):
-    def test_apply_deletes_tombstones_and_trashes_body(self):
+    def test_apply_deletes_tombstones_preserves_ts_and_trashes_body(self):
         records_dir = _tmp_records_dir()
         store = Store(records_dir)
-        store.append_entries(
-            "a", [{"entry_id": "a-1", "date": _today(), "ts": _today_ts(8), "tag": "", "text": "将被删"}]
-        )
+        ts = _today_ts(9)
+        entry = {"entry_id": str(ts), "date": _today(), "ts": ts, "tag": "", "text": "将被删"}
+        store.append_entries("a", [entry])
         accepted, rejected = store.apply_deletes(
-            "b", [{"entry_id": "a-1", "date": _today(), "entry": {"ts": _today_ts(8)}}]
+            "b", [{"entry_id": str(ts), "date": _today(), "entry": entry}]
         )
-        self.assertEqual(accepted, ["a-1"])
+        self.assertEqual(accepted, [str(ts)])
         self.assertEqual(rejected, [])
-        self.assertIn("a-1", store.data["tombstones"])
+        snap = store.snapshot()
+        self.assertNotIn(str(ts), snap["entries"])
+        self.assertEqual(ts, snap["tombstones"][str(ts)]["entry_ts"])
         self.assertIn("将被删", (records_dir / "trash.md").read_text(encoding="utf-8"))
 
     def test_apply_deletes_unknown_id_with_body(self):
@@ -238,7 +202,6 @@ class StdioSessionTest(unittest.TestCase):
             self.store,
             status_ai=lambda: {"model": "deepseek-chat"},
             automation_status=lambda: {"tasks": {"daily_summary": {"status": "ok"}}},
-            watch_interval=0,
         )
 
     def tearDown(self):
@@ -320,7 +283,7 @@ class StdioSessionTest(unittest.TestCase):
             + json.dumps({"id": 2, "op": "status"}) + "\n"
         )
         out = io.StringIO()
-        rc = serve_stdio(self.store, watch_interval=0, in_stream=inp, out_stream=out)
+        rc = serve_stdio(self.store, in_stream=inp, out_stream=out)
         self.assertEqual(0, rc)
         lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
         self.assertEqual("ready", lines[0]["event"])
@@ -328,51 +291,6 @@ class StdioSessionTest(unittest.TestCase):
         self.assertTrue(lines[1]["ok"])
         self.assertEqual(400, lines[2]["code"])
         self.assertEqual(2, lines[3]["id"])
-
-    def test_watch_loop_pushes_today_and_reports_changed_events(self):
-        import os
-
-        r_in, w_in = os.pipe()
-        r_out, w_out = os.pipe()
-        auto_state = self.root / "AnalysisReports" / ".automation-state.json"
-        auto_state.parent.mkdir(parents=True, exist_ok=True)
-        auto_state.write_text("{}", encoding="utf-8")
-
-        session = StdioSession(
-            self.store,
-            automation_state_path=auto_state,
-            watch_interval=0.05,
-        )
-        in_f = os.fdopen(r_in, "r", encoding="utf-8")
-        out_f = os.fdopen(w_out, "w", encoding="utf-8")
-        reader = os.fdopen(r_out, "r", encoding="utf-8")
-        writer = os.fdopen(w_in, "w", encoding="utf-8")
-
-        t = threading.Thread(target=session.serve, args=(in_f, out_f), daemon=True)
-        t.start()
-        try:
-            ready = json.loads(reader.readline())
-            self.assertEqual("ready", ready["event"])
-
-            # 外部写入（模拟另一台设备）→ 监测线程应推送 today_changed
-            self.store.append_entries(
-                "other", [{"entry_id": "ext-1", "date": _today(), "ts": _today_ts(9), "tag": "", "text": "跨进程"}]
-            )
-            evt1 = json.loads(reader.readline())
-            self.assertEqual("today_changed", evt1["event"])
-            self.assertEqual(["ext-1"], [e["entry_id"] for e in evt1["data"]["entries"]])
-
-            # 后台 AI 更新 .automation-state.json → 监测线程推送 reports_changed
-            time.sleep(0.06)
-            auto_state.write_text('{"updated": true}', encoding="utf-8")
-            evt2 = json.loads(reader.readline())
-            self.assertEqual("reports_changed", evt2["event"])
-        finally:
-            writer.close()
-            t.join(timeout=2.0)
-            reader.close()
-            in_f.close()
-            out_f.close()
 
 
 if __name__ == "__main__":

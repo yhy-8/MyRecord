@@ -67,7 +67,6 @@ def _make_stdio_callbacks(data_dir: Path) -> dict:
         "read_report": read_report,
         "automation_status": automation_status,
         "status_ai": status_ai,
-        "automation_state_path": data_dir / "AnalysisReports" / ".automation-state.json",
     }
 
 

@@ -46,7 +46,7 @@ class AgentModuleTests(unittest.TestCase):
 
         self.assertEqual("## 本周回顾\n- 完成记录模块开发。[1]", body)
         self.assertEqual(
-            [{"structured_output": False, "thinking": True, "max_tokens": 65536}],
+            [{"structured_output": False, "max_tokens": 65536}],
             calls,
         )
 

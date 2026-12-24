@@ -29,7 +29,6 @@ class AgentSpec:
     can_read_raw: bool
     instructions: str
     structured_output: bool
-    thinking: bool
     max_tokens: int
 
 
@@ -118,7 +117,6 @@ def invoke_agent(
         prompt,
         model_config,
         structured_output=spec.structured_output,
-        thinking=spec.thinking,
         max_tokens=spec.max_tokens,
     )
     text, success = response
@@ -162,7 +160,6 @@ REPORT_SPEC = AgentSpec(
 - 只输出一个**纯 JSON 对象**，不要任何额外文字、说明、Markdown 代码围栏或包装标签。
 - summary 内文可用 Markdown 排版；禁止编造、心理诊断和行为教练式指示；区分用户记录与引用的 AI 内容。""",
     structured_output=False,
-    thinking=True,
     max_tokens=65536,
 )
 

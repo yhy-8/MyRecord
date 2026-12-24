@@ -149,8 +149,7 @@ def summarize_diary(date: str, model_config: settings.ModelDict) -> tuple[str, b
         response = call_ai(
             current_prompt,
             model_config,
-            thinking=False,
-            max_tokens=4096,
+            max_tokens=16384,
         )
         raw_summary, success = response
         if not success:

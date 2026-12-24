@@ -196,6 +196,24 @@ class SSHTransportEdgeTests(unittest.TestCase):
         finally:
             transport.close()
 
+    def test_auto_reconnects_once_when_idle_pipe_exits(self):
+        """复用的旧管道静默退出后，下一次 request 自动重建管道并成功返回。"""
+        script = (
+            "import json, sys; "
+            "print(json.dumps({'event': 'ready', 'version': 1}), flush=True); "
+            "req = json.loads(sys.stdin.readline()); "
+            "print(json.dumps({'id': req['id'], 'ok': True, 'data': {'ok': True}}), flush=True)"
+            # 处理完 1 条请求后进程立即退出（模拟空闲连接断掉）
+        )
+        transport = SSHTransport(lambda: ([sys.executable, "-u", "-c", script], "ssh x", "ssh x"))
+        try:
+            self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
+            # 等子进程退出后再发第二次请求：应自动重连并成功
+            time.sleep(0.1)
+            self.assertTrue(transport.request("ping", timeout=3.0)["ok"])
+        finally:
+            transport.close()
+
 
 class SyncClientEdgeBase(unittest.TestCase):
     def setUp(self):
@@ -297,6 +315,14 @@ class EnqueueNonBlockingTests(SyncClientEdgeBase):
 
 
 class OutboxDeleteTests(SyncClientEdgeBase):
+    def test_enqueue_delete_removes_unsent_entry_from_outbox(self):
+        entry = {"entry_id": "d1", "date": _TODAY, "ts": 5, "text": "x"}
+        self.client.enqueue(entry)
+        self.assertEqual(["d1"], [e["entry_id"] for e in sync._load_outbox()])
+        self.client.enqueue_delete(entry)
+        self.assertEqual([], sync._load_outbox())
+        self.assertEqual(["d1"], [d["entry_id"] for d in sync._load_deletes()])
+
     def test_send_pending_pushes_delete_and_clears(self):
         seen = {}
 

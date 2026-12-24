@@ -187,17 +187,28 @@ class HTTPErrorClassificationTests(unittest.TestCase):
         self.assertIn(OUTPUT_TRUNCATED_MARKER, response.text)
 
     @patch("server.ai.ai_client.requests.post")
-    def test_reasoning_effort_passed_only_when_thinking_enabled_and_configured(self, post):
+    def test_reasoning_effort_uniformly_controlled_by_model_config(self, post):
         post.return_value = _Resp(self.ok_choices)
         model = {**self.model, "reasoning_effort": "high"}
 
-        call_ai("问题", model, thinking=True)
+        # 默认 thinking=None（日总结与周/月报统一走此路径）：按 model.reasoning_effort 自动开启并透传
+        call_ai("问题", model)
         self.assertEqual("high", post.call_args.kwargs["json"]["reasoning_effort"])
 
+        # DeepSeek 下同样自动开启 thinking 并跳过 temperature
+        ds = {**model, "api_url": "https://api.deepseek.com/chat/completions", "temperature": 0.5}
+        call_ai("问题", ds)
+        ds_payload = post.call_args.kwargs["json"]
+        self.assertEqual({"type": "enabled"}, ds_payload["thinking"])
+        self.assertEqual("high", ds_payload["reasoning_effort"])
+        self.assertNotIn("temperature", ds_payload)
+
+        # 显式关闭 thinking=False 时不下发 reasoning_effort
         call_ai("问题", model, thinking=False)
         self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
 
-        call_ai("问题", {**self.model, "reasoning_effort": ""}, thinking=True)
+        # 配置留空时不下发 reasoning_effort
+        call_ai("问题", {**self.model, "reasoning_effort": ""})
         self.assertNotIn("reasoning_effort", post.call_args.kwargs["json"])
 
 

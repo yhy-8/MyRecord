@@ -1,15 +1,13 @@
 """服务端权威存储：**「今天」的 ``Records/<今天>.md`` 文件即唯一事实源**。
 
-- 「今天」的条目/墓碑以 ``Records/<今天>.md`` 整文件为准。服务端不另存任何状态副本
-  （不再需要 ``state.json``）：所有写操作（新增 / 删除）都在跨进程 ``.journal.lock`` +
-  内存锁下「读文件 → 按 entry_id 合并 → 原子写回」，多进程（如多个 SSH stdio 会话
-  与 AI 后台进程）天然共享同一事实源。
+- 无内存副本、无 ``state.json``：每次读取直接解析磁盘上的 ``Records/<今天>.md``，
+  每次写入（新增 / 删除）都在跨进程 ``.journal.lock`` 下「读文件 → 按 entry_id 合并 →
+  原子写回」，多进程并发或更新部署、重启都不会丢失当天记录。
 - ``Records/trash.md``：单文件垃圾桶（全部已删正文），同样以文件为准。
-- 变更令牌：``sha256(今天文件内容)``；用于检测变化，不筛选数据（pull 始终返回今天全量，
-  客户端按 entry_id 幂等合并）。
-- 同一 entry_id 已存在（协议只有新增/删除，正常只可能是重试或毫秒碰撞）时，**以
-  文件现有内容为准**：来的那条视为已处理（客户端可清 outbox），不替换、不复活，
-  并记一条 ``entry_id_conflict`` 日志。客户端对账时以云端块替换本地块，使两端收敛。
+- 变更令牌：``sha256(今天文件内容)``；``pull`` 始终返回今天全量，客户端按 ``entry_id``
+  幂等合并。
+- 同一 ``entry_id`` 已存在时，**以文件现有内容为准**：视为已处理（客户端可清 outbox），
+  不替换、不复活，并记一条 ``entry_id_conflict`` 日志。
 """
 
 import contextlib
@@ -17,7 +15,6 @@ import datetime
 import hashlib
 import logging
 import re
-import threading
 from pathlib import Path
 
 from . import render
@@ -37,7 +34,6 @@ def today_utc8() -> str:
 
 
 def _as_int(value: object, default: int = 0) -> int:
-    """把值安全转为 int；遇到 None / 非数值（畸形客户端数据）时用 default，避免崩溃。"""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -45,10 +41,7 @@ def _as_int(value: object, default: int = 0) -> int:
 
 
 def _normalized_date(value: object, ts: int) -> str:
-    """把 entry 的 date 规范为合法的 YYYY-MM-DD；非法时回退到由 ts 推导。
-
-    date 会拼进文件名（<date>.md），禁止任何含路径分隔符/.. 的非日期值。
-    """
+    """把 entry 的 date 规范为合法的 YYYY-MM-DD；非法时回退到由 ts 推导。"""
     if isinstance(value, str):
         try:
             return datetime.date.fromisoformat(value).isoformat()
@@ -69,11 +62,6 @@ def derive_date(ts: int) -> str:
 class Store:
     def __init__(self, records_dir: Path):
         self.records_dir = Path(records_dir)
-        self._lock = threading.RLock()
-        self._changed = threading.Condition(self._lock)
-        # 条目/墓碑仅为今天文件的内存解析视图（无持久化副本，权威在 Records/<今天>.md）。
-        self.data: dict[str, dict] = {"entries": {}, "tombstones": {}}
-        self._refresh_cache()
 
     # ---------- 今天文件读写 ----------
 
@@ -110,14 +98,6 @@ class Store:
         ordered = sorted(blocks, key=lambda item: (item[0], item[1]))
         atomic_write(path, header + "".join(block[2] for block in ordered))
 
-    def _refresh_cache(self) -> None:
-        """从今天文件重建内存视图。"""
-        today = today_utc8()
-        _header, entries, tombstones = render.parse_day(self._read_today(), today)
-        with self._lock:
-            self.data["entries"] = {e["entry_id"]: e for e in entries}
-            self.data["tombstones"] = {t["entry_id"]: t for t in tombstones}
-
     def _append_trash(self, bodies: list[dict]) -> None:
         """把若干被删正文并入单文件垃圾桶 ``Records/trash.md``（按时间戳排序、按 id 去重）。"""
         path = self.records_dir / "trash.md"
@@ -144,19 +124,10 @@ class Store:
         self.records_dir.mkdir(parents=True, exist_ok=True)
         atomic_write(path, "".join(text + "\n" for _key, _block_id, text in existing))
 
-    # ---------- 条目 ----------
+    # ---------- 写操作（仅今天，立即原子落盘） ----------
 
     def append_entries(self, device_id: str, entries: list[dict]) -> tuple[list[str], list[str]]:
-        """按 entry_id 合并多个条目（**仅今天**），返回 (accepted, rejected)。
-
-        - accepted：实际新增、或已被权威处理（已删或已存在）的 entry_id，客户端可清 outbox。
-        - rejected：``date != 今天`` 的 entry_id（过期/异常），未入库。批次内只要含过期条目
-          即整体拒绝（客户端作废后单独重推有效条目）。
-
-        已删（墓碑）或已存在（同 id）的条目都不重新入库：前者防复活，后者以文件（云端）
-        现有内容为准（同 id 内容不同只可能是重试/碰撞，记录日志，服务端不替换；客户端对账时
-        用云端块替换本地块）。
-        """
+        """按 entry_id 合并多个条目（**仅今天**），返回 ``(accepted, rejected)``。"""
         today = today_utc8()
         added: list[str] = []
         superseded: list[str] = []
@@ -171,7 +142,7 @@ class Store:
         if rejected:
             return [], rejected
 
-        with self._journal_locked(), self._lock:
+        with self._journal_locked():
             _header, blocks = self._read_blocks(today)
             entry_ids = {
                 block_id for _ts, block_id, text in blocks if render.is_entry_block(text)
@@ -203,8 +174,6 @@ class Store:
                 added.append(entry_id)
             if added:
                 self._write_blocks(self._today_path(), _header, blocks)
-                self._refresh_cache()
-                self._changed.notify_all()
         return added + superseded, rejected
 
     def _warn_if_conflict(self, entry_id, entry, blocks, today) -> None:
@@ -223,63 +192,13 @@ class Store:
                 )
             return
 
-    def tombstone(
-        self, entry_id: str, deleted_by: str, entry_body: dict | None = None
-    ) -> bool:
-        """为某 entry_id 写 tombstone 并把正文移入垃圾桶（**仅今天可删**），返回是否新产生。
-
-        - entry 在今天文件里：正文取自文件。
-        - entry 不在（客户端离线新建、尚未推送就删除）：正文取自客户端随删除一并发来的
-          ``entry_body``。
-        - 两者都没有：无可删内容，返回 False。
-        - 已有墓碑：幂等返回 False。
-        """
-        today = today_utc8()
-        with self._journal_locked(), self._lock:
-            _header, blocks = self._read_blocks(today)
-            tomb_ids = {
-                block_id for _ts, block_id, text in blocks if not render.is_entry_block(text)
-            }
-            if entry_id in tomb_ids:
-                return False
-            entry_blocks = [
-                (ts, text)
-                for ts, block_id, text in blocks
-                if block_id == entry_id and render.is_entry_block(text)
-            ]
-            parsed = (
-                render.parse_entry_block(entry_blocks[0][1], today)
-                if entry_blocks
-                else None
-            )
-            body = parsed or entry_body
-            if body is None:
-                return False
-            date = (body or {}).get("date") or today
-            if date != today:
-                return False
-            blocks = [
-                item
-                for item in blocks
-                if not (item[1] == entry_id and render.is_entry_block(item[2]))
-            ]
-            sort_ts = _as_int((body or {}).get("ts")) or (
-                entry_blocks[0][0] if entry_blocks else 0
-            )
-            blocks.append((sort_ts, entry_id, render.tombstone_block(entry_id) + "\n"))
-            self._write_blocks(self._today_path(), _header, blocks)
-            self._append_trash([body])
-            self._refresh_cache()
-            self._changed.notify_all()
-        return True
-
     def apply_deletes(
         self, device_id: str, deletes: list[dict]
     ) -> tuple[list[str], list[str]]:
-        """批量应用客户端删除（tombstone 以 entry_id 为准，**仅今天**），返回 (accepted, rejected)。
+        """批量应用客户端删除（tombstone 以 entry_id 为准，**仅今天**），返回 ``(accepted, rejected)``。
 
         每个 delete 形如 ``{entry_id, date, entry}``：``entry`` 是被删正文（离线新建后即删、
-        云端从未有过时据此把正文放进垃圾桶）。与 append_entries 同样的批次拒绝语义。
+        云端从未有过时据此把正文放进垃圾桶，并写入墓碑防别端重推复活）。
         """
         today = today_utc8()
         accepted: list[str] = []
@@ -297,7 +216,7 @@ class Store:
         if rejected:
             return [], rejected
 
-        with self._journal_locked(), self._lock:
+        with self._journal_locked():
             _header, blocks = self._read_blocks(today)
             tomb_ids = {
                 block_id for _ts, block_id, text in blocks if not render.is_entry_block(text)
@@ -342,43 +261,23 @@ class Store:
                 self._write_blocks(self._today_path(), _header, blocks)
                 if trash_bodies:
                     self._append_trash(trash_bodies)
-                self._refresh_cache()
-                self._changed.notify_all()
         return accepted, rejected
 
-    # ---------- 对账 / 拉取 ----------
-
-    def _token_locked(self) -> str:
-        return hashlib.sha256(self._read_today().encode("utf-8")).hexdigest()
+    # ---------- 读操作（直接以磁盘文件为准） ----------
 
     def today_state(self) -> dict:
-        """当前「今天」的权威全量：全部条目 + 全部墓碑（按时间有序）+ 变更令牌。
-
-        直接解析今天文件，状态与扇出均以文件内容为准。
-        """
+        """当前「今天」的权威全量：直接解析磁盘今天文件，返回条目、墓碑与 sha256 令牌。"""
         today = today_utc8()
-        with self._lock:
-            content = self._read_today()
-            _header, entries, tombstones = render.parse_day(content, today)
-            token = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        content = self._read_today()
+        _header, entries, tombstones = render.parse_day(content, today)
+        token = hashlib.sha256(content.encode("utf-8")).hexdigest()
         entries.sort(key=lambda e: (_as_int(e.get("ts")), e["entry_id"]))
         tombstones.sort(key=lambda t: (_as_int(t.get("entry_ts")), t["entry_id"]))
         return {"token": token, "entries": entries, "tombstones": tombstones}
 
     def pull(self, after_token: str = "") -> dict:
-        """返回「今天」的全量条目与墓碑（令牌不筛选数据，客户端按 entry_id 幂等合并）。"""
+        """返回「今天」的全量条目与墓碑（客户端按 entry_id 幂等合并）。"""
         return self.today_state()
-
-    def wait_for_change(self, after_token: str, timeout: float = 25.0) -> dict:
-        """等待今天文件变化（用于进程内测试或同步等待）；变化即返回今天全量，超时返回空增量。"""
-        with self._changed:
-            if self._token_locked() != after_token:
-                return self.today_state()
-            self._changed.wait(timeout)
-            token = self._token_locked()
-            if token != after_token:
-                return self.today_state()
-            return {"token": token, "entries": [], "tombstones": []}
 
     def today_file_counts(self) -> tuple[int, int]:
         """从「今天」的 Records 文件解析条目数与墓碑数（计数以文件为准）。"""

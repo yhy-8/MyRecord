@@ -40,7 +40,6 @@ class StdioReportsAndPingTest(unittest.TestCase):
             self.store,
             list_reports=list_reports,
             read_report=read_report,
-            watch_interval=0,
         )
 
     def tearDown(self):

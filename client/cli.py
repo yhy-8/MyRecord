@@ -1,17 +1,15 @@
 """交互入口（统一单模式，共 /v /c /h /d /name /status 六个命令）。
 
-同步规范：客户端通过一条常驻 SSH 子进程与服务端 `stdio` 会话交互，**同步是全自动、无感知的**。
-运行期间后台两个线程：接收线程处理服务端主动推送的变更事件并负责断线自动重连完整对账；
-推送线程把本地入队的记录/删除入队即推、失败定期重试。输入线程只写本地 + 入队，不卡顿。
+同步规范：客户端维护一条常驻 SSH 子进程，以同步“一问一答”与服务端 `stdio` 交互。
+后台仅一个同步线程：启动离线或断线时定时重连并完整对账（`full_sync`），在线空闲时
+零流量，有新记录或离线 `/d` 删除入队时立即推送。输入线程只写本地 + 入队，不卡顿。
 """
 
 import datetime
-import logging
 import re
 import subprocess
 import sys
 import threading
-import time
 
 from rich.console import Console
 from rich.panel import Panel
@@ -301,35 +299,6 @@ def _write_record(client: SyncClient, text: str) -> None:
     client.enqueue(entry)
 
 
-def _sync_loop(client: SyncClient, synced: bool = False) -> None:
-    """后台接收循环：连上即完整对账，随后监听服务端主动推送的变更事件；断线自动重连。"""
-    logger = logging.getLogger(__name__)
-    while True:
-        try:
-            if not synced:
-                client.run_full_sync()
-                synced = True
-            event = client.wait_event(timeout=5.0)
-            if event is None:
-                if not client.is_connected:
-                    synced = False
-                    time.sleep(5)
-                continue
-            kind = event.get("event")
-            if kind == "today_changed":
-                client.apply_push_delta(event.get("data") or {})
-            elif kind == "reports_changed":
-                client.sync_reports()
-                client.sync_history_files()
-            elif kind == "disconnected":
-                synced = False
-                time.sleep(5)
-        except Exception as error:  # noqa: BLE001 - 后台线程必须自愈，绝不退出
-            logger.debug("sync_loop_reconnect error=%s", error)
-            synced = False
-            time.sleep(5)
-
-
 def _report_startup_status(client: SyncClient, status: dict) -> None:
     """按 SSH 配置与连通状态播报启动信息。"""
     console = Console()
@@ -367,9 +336,10 @@ def run_interactive() -> int:
 
         if status.get("configured", True):
             threading.Thread(
-                target=_sync_loop, args=(client, synced), daemon=True
+                target=client.background_sync_loop,
+                kwargs={"initial_synced": synced},
+                daemon=True,
             ).start()
-            threading.Thread(target=client.flush_pending_loop, daemon=True).start()
 
         while True:
             try:
